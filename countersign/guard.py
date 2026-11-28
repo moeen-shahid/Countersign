@@ -26,6 +26,7 @@ from .audit import AuditLog, canonical
 from .bank import BankDeclined, MockBank
 from .iban import canonical_iban, find_ibans
 from .models import (
+    DEFAULT_CURRENCY,
     Decision,
     Mandate,
     Outcome,
@@ -297,6 +298,16 @@ class Guard:
                 raise ValueError("draft_digest must be the draft's digest (letters and digits)")
             if self._clock() >= mandate.expires_at:
                 raise ValueError("the mandate has already expired")
+            # One task, one currency. A payee on file is paid only in the currency
+            # its usual amounts are kept in: comparing 480 dollars with a usual 480
+            # euros would be a silent conversion at a rate of one.
+            for payee in mandate.payees:
+                on_file = self.vendors.currency_of(payee)
+                if on_file is not None and on_file != mandate.currency:
+                    raise ValueError(
+                        f"{_label(payee)} is paid in {on_file} according to the vendor file, "
+                        f"and this task is in {mandate.currency}. A task has one currency and "
+                        "nothing is converted: start a task in the payee's currency")
             instruction = mandate.instruction
             digest = _sha256(instruction)
             matches = tuple(find_ibans(instruction))
@@ -443,7 +454,8 @@ class Guard:
                     {"task": task, "hold": hold.id, "approver": who, "payee": req.payee,
                      "account": req.account},
                 )
-                self.vendors.add_account(req.payee, req.account, when=self._now())
+                self.vendors.add_account(req.payee, req.account, when=self._now(),
+                                         currency=self._currency())
             return result
 
     def check_confirmation(
@@ -1067,7 +1079,8 @@ class Guard:
 
         try:
             transfer = self.bank.transfer(
-                req.payee, req.account, req.amount, req.reference, idempotency_key=key
+                req.payee, req.account, req.amount, req.reference, idempotency_key=key,
+                currency=self._currency(),
             )
         except BankDeclined as exc:
             # A definite no: nothing moved, so take the count back.
@@ -1102,9 +1115,15 @@ class Guard:
             return PayResult(unknown, hold_id=hold_id, request=req)
 
         record["transfer"] = transfer.id
-        self.vendors.record_payment(req.payee, req.amount, usual=self._usual(req, usual))
+        self.vendors.record_payment(req.payee, req.amount, usual=self._usual(req, usual),
+                                    currency=self._currency())
         self._after_bank("payment_executed", {**data, "transfer": transfer.id})
         return PayResult(decision, transfer_id=transfer.id, hold_id=hold_id, request=req)
+
+    def _currency(self) -> str:
+        """The currency money moves in: the task's. A payment is only allowed or
+        countersigned inside a task, and rule M3 refuses any other currency."""
+        return self.mandate.currency if self.mandate is not None else DEFAULT_CURRENCY
 
     def _usual(self, req: PaymentRequest, marked: bool) -> bool:
         """Does an executed payment join the payee's usual amounts?

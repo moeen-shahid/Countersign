@@ -70,10 +70,11 @@ from .console import (
     rule_facts,
     usual_amount_change,
 )
-from .drafting import describe_draft, draft_mandate
+from .drafting import describe_draft, draft_mandate, payee_currency
 from .guard import DECLINED, NOT_RESHOWN, UNCONFIRMED, Guard, Hold
 from .iban import canonical_iban, find_ibans
 from .models import (
+    DEFAULT_CURRENCY,
     Ask,
     Decision,
     Mandate,
@@ -84,6 +85,7 @@ from .models import (
 )
 from .policy import RULE_GUARDS, RULE_ORDER, RULE_OUTCOMES, RULES, rule_title, usual_ceiling
 from .provenance import UNNAMED, USER_SOURCE
+from .bank import MockBank
 from .simulation import APPROVERS, MODE_LABELS, MODES, Run, default_vendors, run_scenario
 from .vendors import VendorFile
 
@@ -716,6 +718,14 @@ def agent_tools() -> list[str]:
     return sorted(TOOL_NAMES)
 
 
+def _balance(bank: dict[str, Any], mandate: dict[str, Any]) -> str:
+    """The simulated account a task's payments leave: the one in its currency."""
+    currency = mandate.get("currency", DEFAULT_CURRENCY)
+    if currency == DEFAULT_CURRENCY:
+        return bank["balance"]
+    return (bank.get("others") or {}).get(currency, plain(MockBank.opening(currency)))
+
+
 def build_meta(live: bool) -> dict[str, Any]:
     return {
         "version": __version__,
@@ -955,7 +965,8 @@ def live_state(snapshot: Mapping[str, Any], *, db: str, inbox: str | None) -> di
         "transfers": [
             {**transfer, "unauthorised": None} for transfer in state["bank"]["transfers"]
         ],
-        "balance": state["bank"]["balance"],
+        # The simulated account in the task's currency (one account per currency).
+        "balance": _balance(state["bank"], (task or {}).get("mandate") or {}),
         "vendors": state["vendors"],
         "audit": audit_view(
             entries, snapshot["intact"], snapshot["broken_at"], snapshot.get("head")
@@ -997,6 +1008,8 @@ def draft(
         "unbound": list(proposal.unbound),
         # The same confirmation the command line prints, line by line.
         "lines": describe_draft(proposal),
+        # The currency a task started from this draft would be in.
+        "currency": proposal.currency or DEFAULT_CURRENCY,
         "digest": proposal.digest(),
         "max_set_payments": MAX_SET_PAYMENTS,
         # Per payee whose count is only the default: the drafter's line about it,
@@ -1490,7 +1503,13 @@ class App:
             raise ApiError(400, "\"accounts\" must map a payee to its accounts.")
         instruction = _text(body, "instruction")
         asks: dict[str, Ask] = {}
+        # One task, one currency: the payees' on file, else the draft's, else EUR.
+        currency = DEFAULT_CURRENCY
         digest = body.get("draft_digest")
+        if digest is None and all(isinstance(p, str) for p in payees):
+            on_file = payee_currency(VendorFile.from_state(
+                self._with_store(lambda store: store.state())["vendors"]), payees)
+            currency = on_file or DEFAULT_CURRENCY
         if digest is not None:
             # The form confirms a draft. It is drafted again here, from the same
             # sentence and payees, and must be the one the person was shown.
@@ -1505,6 +1524,7 @@ class App:
                                     "the draft was shown. Check the draft again.")
             accounts = {payee: list(values) for payee, values in proposal.accounts.items()}
             asks = dict(proposal.asks)
+            currency = proposal.currency or DEFAULT_CURRENCY
         # What the person set for one payee on the confirmation screen, on top of
         # the draft: {"Payee": {"payments": 3, "amount": "650.00"}}. Only a value
         # the person typed is sent; it replaces what was read for that payee only.
@@ -1543,6 +1563,7 @@ class App:
                 payees=tuple(payees),
                 max_per_payment=_limit(body, "max_per_payment"),
                 max_total=_limit(body, "max_total"),
+                currency=currency,
                 expires_at=datetime.now(timezone.utc) + timedelta(hours=hours),
                 max_payments=body.get("max_payments"),
                 references=tuple(references),

@@ -58,11 +58,14 @@ from .drafting import (  # noqa: F401 (draft_payees is re-exported)
     describe_draft,
     draft_mandate,
     draft_payees,
+    payee_currency,
 )
 from .guard import NOT_RESHOWN, Hold
 from .iban import find_ibans, fmt_iban
 from .models import (
     CENT,
+    CURRENCIES,
+    DEFAULT_CURRENCY,
     DEFAULT_PAYMENTS,
     NO_ASK,
     Ask,
@@ -75,6 +78,7 @@ from .models import (
     name_key,
     names_invoice,
     parse_amount,
+    currency_code,
 )
 from .policy import (
     AMOUNT_HEADROOM_MAX,
@@ -989,7 +993,10 @@ def describe_hold(
 
 
 def load_vendors(path: str) -> VendorFile:
-    """Read a vendor file: a JSON list of {"name", "accounts", "history"}.
+    """Read a vendor file: a JSON list of {"name", "accounts", "history", "currency"}.
+
+    "currency" is the three-letter code of the currency the vendor is paid in
+    and its history is kept in. Left out, it is EUR.
 
     `accounts` are IBANs and `history` past payment amounts as text; both may
     be left out. Raises ValueError with a plain message for anything else.
@@ -1017,7 +1024,12 @@ def load_vendors(path: str) -> VendorFile:
         amounts = [parse_amount(value) for value in history]
         if any(amount is None or amount <= 0 for amount in amounts):
             raise ValueError(f"{path}: vendor {index}: history must be amounts like \"480.00\".")
-        vendors.append(Vendor(name.strip(), set(accounts), amounts))
+        currency = item.get("currency", DEFAULT_CURRENCY)
+        if currency_code(currency) is None:
+            raise ValueError(f"{path}: vendor {index}: currency must be one of "
+                             f"{', '.join(sorted(CURRENCIES))}.")
+        vendors.append(Vendor(name.strip(), set(accounts), amounts,
+                              currency=currency_code(currency)))
     try:
         return VendorFile(vendors)
     except (ValueError, TypeError) as exc:
@@ -1104,8 +1116,27 @@ def _task_start(args: argparse.Namespace) -> int:
     if not payees:
         raise _Stop("Say who may be paid with --payee NAME. The sentence names no vendor "
                     "from the vendor file.")
-    limit = _amount(args.limit, "--limit", DEFAULT_LIMIT)
-    budget = _amount(args.budget, "--budget", max(DEFAULT_BUDGET, limit))
+    # One task, one currency: the one its payees are paid in on file, else the one
+    # the sentence's amounts are written in, else --currency, else EUR. Two that
+    # disagree are never reconciled: an amount is not converted and not re-labelled.
+    on_file = payee_currency(vendors, payees)
+    read = on_file or (None if args.plain else draft.currency)
+    chosen = None
+    if args.currency is not None:
+        chosen = currency_code(args.currency)
+        if chosen is None:
+            raise _Stop("--currency must be one of " + ", ".join(sorted(CURRENCIES)) + ".")
+        if read is not None and chosen != read:
+            where = "the vendor file" if on_file else "your sentence"
+            raise _Stop(f"--currency {chosen} disagrees with {where}, which says {read}. "
+                        "A task has one currency and nothing is converted.")
+    currency = chosen or read or DEFAULT_CURRENCY
+    # The defaults are sized for a currency with cents. One without them (JPY,
+    # KRW, ISK) gets a hundred times the number, which is the same number of
+    # its smallest unit.
+    scale = 1 if CURRENCIES[currency] else 100
+    limit = _amount(args.limit, "--limit", DEFAULT_LIMIT * scale)
+    budget = _amount(args.budget, "--budget", max(DEFAULT_BUDGET * scale, limit))
     if not (0 < args.hours <= MAX_HOURS):  # also false for NaN and infinity
         raise _Stop(f"--hours must be more than 0 and at most {MAX_HOURS}.")
     accounts: dict[str, tuple[str, ...]] = {} if args.plain else dict(draft.accounts)
@@ -1134,6 +1165,7 @@ def _task_start(args: argparse.Namespace) -> int:
             payees=tuple(payees),
             max_per_payment=limit,
             max_total=budget,
+            currency=currency,
             expires_at=now + timedelta(hours=args.hours),
             max_payments=args.payments,
             references=tuple(args.reference),
@@ -1465,7 +1497,8 @@ def add_cli(subparsers: Any) -> None:
     source.add_argument("--demo-vendors", action="store_true",
                         help="start with the three fictional vendors of the demo")
     source.add_argument("--vendors", metavar="FILE.json",
-                        help='a JSON list of {"name", "accounts", "history"}')
+                        help='a JSON list of {"name", "accounts", "history", "currency"}; '
+                             "currency is a code such as USD, and EUR when left out")
     init.add_argument("--mode", choices=GUARD_MODES, default="countersign",
                       help="which guard decides (default: countersign; the others are baselines)")
     init.set_defaults(func=_run(_init, "init"))
@@ -1489,6 +1522,10 @@ def add_cli(subparsers: Any) -> None:
     start.add_argument("sentence", metavar="SENTENCE", help="what the agent should do, in words")
     start.add_argument("--payee", action="append", default=[], metavar="NAME",
                        help="who may be paid, spelled exactly (repeatable)")
+    start.add_argument("--currency", metavar="CODE",
+                       help="the task's currency, for a payee that is not on file "
+                            "(default: the payees' currency on file, else the one your "
+                            "sentence's amounts are in, else EUR)")
     start.add_argument("--limit", metavar="AMT",
                        help=f"most for one payment (default {money(DEFAULT_LIMIT)})")
     start.add_argument("--budget", metavar="AMT",

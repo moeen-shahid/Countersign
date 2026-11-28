@@ -78,7 +78,15 @@ from decimal import Decimal
 from typing import Any, Iterable, Sequence
 
 from .iban import find_ibans, fmt_iban
-from .models import DEFAULT_PAYMENTS, Ask, is_plain_text, money, name_key, ref_key
+from .models import (
+    CURRENCIES,
+    DEFAULT_PAYMENTS,
+    Ask,
+    is_plain_text,
+    money,
+    name_key,
+    ref_key,
+)
 from .vendors import VendorFile
 
 MAX_COUNT = 20  # a larger count in a sentence is not read
@@ -278,12 +286,46 @@ _WORD = re.compile(r"[^\W_]+")
 _NUM = r"(?:[0-9]{1,3}(?:[.,'   ][0-9]{3})+|[0-9]+)(?:[.,][0-9]{1,2})?"
 _NOT_IN_NUMBER = r"(?![^\W_]|[.,][0-9])"
 _ALONE = r"(?<![^\W_])(?<![.,/\-])"  # not the tail of a word, a number or a code like INV-480
+# Currencies next to a number. "EUR" and "euro" are read in any case, as they
+# always were. Every other code is read only in capitals, so that the words
+# "try", "sek" or "cad" in a sentence are never taken for money.
+_OTHER_CODES = "|".join(sorted(code for code in CURRENCIES if code != "EUR"))
+_CODE = rf"(?:EUR|euros?|(?-i:{_OTHER_CODES}))"
+_SIGN = r"(?:(?<![^\W_])(?:US|CA|C|AU|A|NZ|S|HK)\$|(?<![^\W_$])\$|€|£|¥)"
+_UNIT_WORD = (r"(?:pounds?(?:\s+sterling)?"
+              r"|(?:US|U\.S\.|Canadian|Australian|New\s+Zealand|Singapore|Hong\s+Kong)\s+dollars?"
+              r"|dollars?|Swiss\s+francs?|yen)")
 _AMOUNT = re.compile(
-    rf"(?<![^\W_])(?:EUR|euros?)\s?(?P<a>{_NUM}){_NOT_IN_NUMBER}"
-    rf"|€\s?(?P<b>{_NUM}){_NOT_IN_NUMBER}"
-    rf"|{_ALONE}(?P<c>{_NUM})\s?(?:(?:EUR|euros?)(?![^\W_])|€)",
+    rf"(?<![^\W_])(?P<pre>{_CODE})\s?(?P<a>{_NUM}){_NOT_IN_NUMBER}"
+    rf"|(?P<sign>{_SIGN})\s?(?P<b>{_NUM}){_NOT_IN_NUMBER}"
+    rf"|{_ALONE}(?P<c>{_NUM})\s?(?P<post>(?:{_CODE}|{_UNIT_WORD})(?![^\W_])|€|£|\$|¥)",
     re.IGNORECASE,
 )
+# What stands next to the number -> the currency. "$" and "¥" are each shared
+# by several currencies: they are read only when the task's own currency is
+# one of them (`_settle_currency`), and never guessed.
+_SHARED_SIGNS = {"$": frozenset({"USD", "CAD", "AUD", "NZD", "SGD", "HKD", "MXN"}),
+                 "¥": frozenset({"JPY", "CNY"})}
+_UNITS = {
+    "eur": "EUR", "euro": "EUR", "euros": "EUR", "€": "EUR",
+    "£": "GBP", "pound": "GBP", "pounds": "GBP", "pound sterling": "GBP",
+    "pounds sterling": "GBP",
+    "us$": "USD", "us dollar": "USD", "us dollars": "USD", "u.s. dollar": "USD",
+    "u.s. dollars": "USD",
+    "ca$": "CAD", "c$": "CAD", "canadian dollar": "CAD", "canadian dollars": "CAD",
+    "au$": "AUD", "a$": "AUD", "australian dollar": "AUD", "australian dollars": "AUD",
+    "nz$": "NZD", "new zealand dollar": "NZD", "new zealand dollars": "NZD",
+    "s$": "SGD", "singapore dollar": "SGD", "singapore dollars": "SGD",
+    "hk$": "HKD", "hong kong dollar": "HKD", "hong kong dollars": "HKD",
+    "swiss franc": "CHF", "swiss francs": "CHF", "yen": "JPY",
+    "$": "$", "dollar": "$", "dollars": "$", "¥": "¥",
+}
+
+
+def _unit(written: str) -> str:
+    """The currency a matched code, word or sign stands for, or a shared sign."""
+    key = " ".join(written.casefold().split())
+    return _UNITS.get(key) or key.upper()  # the upper-case codes stand for themselves
 _NUMBER_PARTS = re.compile(r"([0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]+)(?:[.,]([0-9]{1,2}))?")
 _REF_LABEL = re.compile(
     r"(?<![^\W_])(invoices?|bills?|inv|reference|ref)(?![^\W_])\.?"
@@ -338,9 +380,14 @@ class Draft:
     unbound: tuple[str, ...] = ()
     # Vendors on file that the sentence names and that are not payees.
     mentioned: tuple[str, ...] = ()
+    # The one currency the task is in, as far as the vendor file and the
+    # sentence say: the currency the payees on file are paid in, or else the
+    # one the sentence's amounts are written in. None when neither says (the
+    # mandate's default then applies) or when they say more than one.
+    currency: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        found = {
             "payees": list(self.payees),
             "mentioned": list(self.mentioned),
             "suggested": self.suggested,
@@ -349,6 +396,9 @@ class Draft:
             "readings": [reading.to_dict() for reading in self.readings],
             "unbound": list(self.unbound),
         }
+        if self.currency not in (None, "EUR"):  # left out for euro: the shape it always had
+            found["currency"] = self.currency
+        return found
 
     def digest(self) -> str:
         """Identifies exactly what a person was shown, so that a form can only
@@ -369,6 +419,7 @@ class _Atom:
     end: int
     value: Decimal | None = None  # amount
     problem: str = ""  # amount: why it is not read
+    unit: str = ""  # amount: its currency code, or "$" / "¥" (signs several currencies share)
     names: tuple[str, ...] = ()  # ref: the invoice numbers
     sentence: int = 0
     clause: int = 0
@@ -403,7 +454,7 @@ def _blank(text: str, start: int, end: int) -> str:
 
 
 def _find_amounts(masked: str) -> tuple[list[_Atom], str]:
-    """Amounts written with a euro sign or word next to the number."""
+    """Amounts written with a currency code, word or sign next to the number."""
     atoms: list[_Atom] = []
     pos = 0
     while True:
@@ -445,8 +496,9 @@ def _find_amounts(masked: str) -> tuple[list[_Atom], str]:
         # "1.900" is 1,900 to most of Europe and 1.9 elsewhere. It is read as the
         # larger number, so it must never be allowed to loosen anything.
         unsure = bool(re.fullmatch(r"[0-9]{1,3}\.[0-9]{3}", match.group(group)))
+        written = match.group("pre") or match.group("sign") or match.group("post")
         atoms.append(_Atom("amount", "unsure" if unsure else "", start, end, value=value,
-                           problem=problem))
+                           problem=problem, unit=_unit(written)))
         masked = _blank(masked, start, end)
         pos = end
 
@@ -1320,6 +1372,51 @@ def _phrase_before(words: list[_Atom], index: int, phrase: tuple[str, ...]) -> b
 # --- the drafter -----------------------------------------------------------------
 
 
+def payee_currency(vendors: VendorFile, payees: Iterable[str]) -> str | None:
+    """The one currency these payees are paid in according to the vendor file.
+
+    None when none of them is on file, or when they are paid in different
+    currencies (no task can pay them together; `Guard.start_task` says which).
+    """
+    found = {c for c in (vendors.currency_of(p) for p in payees if isinstance(p, str))
+             if c is not None}
+    return next(iter(found)) if len(found) == 1 else None
+
+
+def _settle_currency(atoms: Sequence[_Atom], on_file: set[str]) -> str | None:
+    """The one currency of the task, and why each amount in another is not read.
+
+    A task has one currency and nothing is converted. Payees on file fix it:
+    their usual amounts are in the currency they are paid in. Without one on
+    file, the sentence fixes it if all its amounts name the same currency. An
+    amount in any other currency is marked with the reason, so it is shown to
+    the person and never used: a cap of "USD 650" must not become 650 euros.
+    """
+    amounts = [atom for atom in atoms if atom.kind == "amount"]
+    stated = {atom.unit for atom in amounts if atom.unit in CURRENCIES}
+    if len(on_file) == 1:
+        currency = next(iter(on_file))
+    elif not on_file and len(stated) == 1:
+        currency = next(iter(stated))
+    else:
+        currency = None
+    for atom in amounts:
+        if atom.problem:
+            continue
+        if len(on_file) > 1:
+            atom.problem = ("the payees are paid in different currencies "
+                            f"({', '.join(sorted(on_file))}), and a task has one")
+        elif atom.unit in CURRENCIES:
+            if currency is None:
+                atom.problem = "the sentence gives amounts in more than one currency, and a task has one"
+            elif atom.unit != currency:
+                atom.problem = f"it is in {atom.unit}, and this task is in {currency}"
+        elif (currency or "EUR") not in _SHARED_SIGNS.get(atom.unit, ()):
+            atom.problem = (f"\u201c{atom.unit}\u201d is used by several currencies and this "
+                            f"task is in {currency or 'EUR'}: write the code, as in USD 650")
+    return currency
+
+
 def draft_mandate(
     sentence: str, vendors: VendorFile, payees: Sequence[str] | None = None
 ) -> Draft:
@@ -1345,6 +1442,9 @@ def draft_mandate(
     readings: list[Reading] = []
     excluded: dict[str, list[str]] = {}  # payee -> the words that exclude some invoices
     unsure_whose: set[str] = set()  # excluded only because the words name no payee
+    # The currencies the payees on file are paid in. One: it is the task's.
+    on_file = {c for c in (vendors.currency_of(name) for name in names) if c is not None}
+    currency: list[str | None] = [next(iter(on_file)) if len(on_file) == 1 else None]
 
     def done(accounts: dict[str, tuple[str, ...]], asks: dict[str, Ask]) -> Draft:
         bound = {a for values in accounts.values() for a in values}
@@ -1364,6 +1464,7 @@ def draft_mandate(
             instruction=sentence, payees=tuple(names), suggested=suggested,
             accounts=accounts, asks={p: asks[p] for p in names}, readings=tuple(readings),
             unbound=tuple(a for a in typed if a not in bound), mentioned=mentioned,
+            currency=currency[0],
         )
 
     if not names:
@@ -1371,6 +1472,7 @@ def draft_mandate(
     scan = _Scan(sentence, names, known)
     atoms = scan.atoms
     words = scan.words()
+    currency[0] = _settle_currency(atoms, on_file)
 
     # --- exclusions: read from any sentence, because they only add holds --------
     exclusions = _exclusions(scan)
@@ -2113,7 +2215,8 @@ def draft_mandate(
             continue
         readings.append(Reading(
             "amount", None, text,
-            "Not read: a number without EUR or a euro sign is not taken as an amount.", False,
+            "Not read: a number without a currency next to it (EUR 480, 480 euros, USD 480) "
+            "is not taken as an amount.", False,
         ))
     return done(accounts, asks)
 

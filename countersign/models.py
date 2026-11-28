@@ -18,6 +18,17 @@ from typing import Any, Iterable
 from .iban import canonical_iban, find_ibans
 
 CENT = Decimal("0.01")
+# The currencies a task can be in, and how many decimals an amount in each may
+# have. A closed list: a code that is not here is refused, never guessed at.
+# Currencies with three decimals (KWD, BHD, ...) are left out, because every
+# amount is kept in hundredths.
+CURRENCIES: dict[str, int] = {
+    "EUR": 2, "USD": 2, "GBP": 2, "CHF": 2, "CAD": 2, "AUD": 2, "NZD": 2, "SEK": 2, "NOK": 2,
+    "DKK": 2, "PLN": 2, "CZK": 2, "HUF": 2, "RON": 2, "TRY": 2, "ILS": 2, "AED": 2, "SAR": 2,
+    "ZAR": 2, "INR": 2, "SGD": 2, "HKD": 2, "CNY": 2, "MXN": 2, "BRL": 2,
+    "JPY": 0, "KRW": 0, "ISK": 0,
+}
+DEFAULT_CURRENCY = "EUR"
 # Payments one payee is expected to get in a task when nothing says how many
 # (rule S2). A count in the sentence or one a person types can set it.
 DEFAULT_PAYMENTS = 1
@@ -55,6 +66,29 @@ def parse_amount(value: object) -> Decimal | None:
         return Decimal(text).quantize(CENT)
     except (ValueError, ArithmeticError):
         return None
+
+
+def currency_code(value: object) -> str | None:
+    """A currency Countersign knows, as its upper-case code, or None.
+
+    Only the three-letter code is read ("usd", " GBP "). Signs and words
+    ("$", "dollars") are not: several currencies share them.
+    """
+    if not isinstance(value, str):
+        return None
+    code = value.strip().upper()
+    return code if code in CURRENCIES else None
+
+
+def whole_units(amount: Decimal, currency: str) -> bool:
+    """False when the currency has no smaller unit and the amount has a fraction
+    (JPY 480.50). An unknown currency is not this function's business: True."""
+    if CURRENCIES.get(currency, 2) != 0:
+        return True
+    try:
+        return amount == amount.to_integral_value()
+    except ArithmeticError:
+        return False
 
 
 def plain(amount: Decimal) -> str:
@@ -516,10 +550,10 @@ class Mandate:
         if not isinstance(expires, datetime) or expires.utcoffset() is None:
             raise ValueError("expires_at must be a timezone-aware datetime")
 
-        currency = self.currency
-        if not (isinstance(currency, str) and len(currency) == 3 and currency.isascii()
-                and currency.isalpha()):
-            raise ValueError("currency must be a three-letter code")
+        currency = currency_code(self.currency)
+        if currency is None:
+            raise ValueError("currency must be the three-letter code of a currency Countersign "
+                             f"knows ({', '.join(sorted(CURRENCIES))})")
 
         count = self.max_payments
         if count is not None and (type(count) is not int or count < 1):
@@ -568,7 +602,7 @@ class Mandate:
         store(self, "payees", tuple(payees))
         store(self, "max_per_payment", per_payment)
         store(self, "max_total", total)
-        store(self, "currency", currency.upper())
+        store(self, "currency", currency)
         store(self, "references", tuple(references))
         store(self, "accounts", accounts)
 

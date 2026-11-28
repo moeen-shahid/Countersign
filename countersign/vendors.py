@@ -5,6 +5,10 @@ The agent has no way to change this file. The guard adds an account only when
 a person approves a hold and explicitly asks for the account to be remembered,
 and it records when it did, so the account can be watched for a while.
 
+`currency` is the one currency the payee is paid in. Every amount in its
+record is in that currency, and a task can pay it only in that currency:
+nothing is ever converted.
+
 `history` holds the amounts that count as usual for the payee: the amounts the
 file was set up with, plus later payments that were inside the usual range or
 that a person marked as usual. Other payments are kept in `other`, so they can
@@ -19,7 +23,7 @@ from decimal import Decimal
 from typing import Any, Iterable
 
 from .iban import canonical_iban
-from .models import name_key, plain
+from .models import CURRENCIES, DEFAULT_CURRENCY, currency_code, name_key, plain
 
 
 @dataclass
@@ -33,6 +37,15 @@ class Vendor:
     # account -> when a person's approval added it (ISO time). Accounts the
     # file was set up with have no entry.
     added: dict[str, str] = field(default_factory=dict)
+    currency: str = DEFAULT_CURRENCY  # the currency of every amount above
+
+
+def _currency(value: object, name: str) -> str:
+    code = currency_code(value)
+    if code is None:
+        raise ValueError(f"vendor {name!r} has a currency Countersign does not know: {value!r} "
+                         f"(it knows {', '.join(sorted(CURRENCIES))})")
+    return code
 
 
 def _canonical(account: object) -> str:
@@ -63,6 +76,7 @@ class VendorFile:
                 history=list(vendor.history),
                 other=list(vendor.other),
                 added=added,
+                currency=_currency(vendor.currency, vendor.name),
             )
 
     def get(self, name: str) -> Vendor | None:
@@ -75,6 +89,11 @@ class VendorFile:
         """Accounts on file for this payee; empty if there are none."""
         vendor = self.get(name)
         return frozenset(vendor.accounts) if vendor is not None else frozenset()
+
+    def currency_of(self, name: str) -> str | None:
+        """The currency this payee is paid in, or None when it is not on file."""
+        vendor = self.get(name)
+        return vendor.currency if vendor is not None else None
 
     def history_for(self, name: str) -> tuple[Decimal, ...]:
         """The amounts that count as usual for this payee."""
@@ -109,14 +128,17 @@ class VendorFile:
                 return vendor
         return None
 
-    def add_account(self, name: str, account: str, when: str | None = None) -> bool:
+    def add_account(self, name: str, account: str, when: str | None = None, *,
+                    currency: str = DEFAULT_CURRENCY) -> bool:
         """Record an account as verified for a payee. Returns False if it was there.
 
         Called only when a person approves a hold and asks to remember it.
-        `when` (ISO time) starts the account's probation (rule P3).
+        `when` (ISO time) starts the account's probation (rule P3). `currency`
+        is the task's, and is used only when this creates the payee's record.
         """
         canonical = _canonical(account)
-        vendor = self._vendors.setdefault(name_key(name), Vendor(name=name))
+        vendor = self._vendors.setdefault(
+            name_key(name), Vendor(name=name, currency=_currency(currency, name)))
         if canonical in vendor.accounts:
             return False
         vendor.accounts.add(canonical)
@@ -133,13 +155,16 @@ class VendorFile:
         del vendor.added[account]
         return True
 
-    def record_payment(self, name: str, amount: Decimal, *, usual: bool = True) -> None:
+    def record_payment(self, name: str, amount: Decimal, *, usual: bool = True,
+                       currency: str = DEFAULT_CURRENCY) -> None:
         """Add an executed payment to the payee's record.
 
         `usual` says whether it counts as a usual amount (`history`) or not
-        (`other`). A payee with no record gets one without accounts.
+        (`other`). A payee with no record gets one without accounts, in
+        `currency` (the task's).
         """
-        vendor = self._vendors.setdefault(name_key(name), Vendor(name=name))
+        vendor = self._vendors.setdefault(
+            name_key(name), Vendor(name=name, currency=_currency(currency, name)))
         (vendor.history if usual else vendor.other).append(amount)
 
     def to_state(self) -> list[dict[str, Any]]:
@@ -150,6 +175,9 @@ class VendorFile:
                 "history": [plain(amount) for amount in vendor.history],
                 "other": [plain(amount) for amount in vendor.other],
                 "added": dict(sorted(vendor.added.items())),
+                # Left out for the default, so a file of euro vendors keeps the
+                # shape, and the digests, it had before currencies were added.
+                **({} if vendor.currency == DEFAULT_CURRENCY else {"currency": vendor.currency}),
             }
             for vendor in self._vendors.values()
         ]
@@ -163,6 +191,7 @@ class VendorFile:
                 history=[Decimal(amount) for amount in item["history"]],
                 other=[Decimal(amount) for amount in item.get("other") or ()],
                 added=dict(item.get("added") or {}),
+                currency=item.get("currency", DEFAULT_CURRENCY),
             )
             for item in state
         )

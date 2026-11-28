@@ -105,6 +105,7 @@ from .models import (
     ref_core,
     ref_key,
     same_invoice,
+    whole_units,
 )
 from .provenance import ProvenanceTracker
 from .vendors import VendorFile
@@ -655,6 +656,19 @@ def _mandate_rules(case: _Case) -> Decision | None:
     if req.currency is not None and req.currency != mandate.currency:
         return case.block(
             "M3", f"The amount is not in the mandate's currency ({mandate.currency})."
+        )
+    # A payee on file is paid only in the currency its usual amounts are kept
+    # in. `Guard.start_task` refuses a task that breaks this, so it is checked
+    # again here only for a state that was not started that way.
+    on_file = ctx.vendors.currency_of(payee)
+    if on_file is not None and on_file != mandate.currency:
+        return case.block(
+            "M3", f"{payee} is paid in {on_file} according to the vendor file, not in the "
+                  f"mandate's currency ({mandate.currency}). Nothing is converted."
+        )
+    if not whole_units(amount, mandate.currency):
+        return case.block(
+            "M3", f"{mandate.currency} has no smaller unit, so the amount must be a whole number."
         )
     if amount > mandate.max_per_payment:
         return case.block(

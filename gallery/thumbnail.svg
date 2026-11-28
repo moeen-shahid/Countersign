@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="800" viewBox="0 0 1200 800">
+  <defs>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#000" flood-opacity="0.55"/>
+    </filter>
+  </defs>
+
+  <rect width="1200" height="800" fill="#151513"/>
+  <rect x="80" y="92" width="56" height="6" rx="3" fill="#a9bbff"/>
+
+  <g font-family="Adwaita Sans, Noto Sans, sans-serif">
+    <text x="80" y="146" font-size="24" font-weight="700" letter-spacing="3" fill="#a9bbff">A PAYMENT FIREWALL FOR AI AGENTS</text>
+    <text x="74" y="262" font-size="124" font-weight="800" letter-spacing="-3" fill="#eceae4">Countersign</text>
+    <text x="80" y="326" font-size="33" fill="#a5a198">Money moves only if it traces back to what you asked for.</text>
+
+    <!-- the three decisions -->
+    <g transform="translate(80 418)">
+      <rect width="150" height="56" rx="12" fill="#15331f"/>
+      <text x="75" y="37" font-size="25" font-weight="800" letter-spacing="1.5" fill="#74d3a0" text-anchor="middle">ALLOW</text>
+      <text x="176" y="37" font-size="26" fill="#eceae4">account you vouched for</text>
+    </g>
+    <g transform="translate(80 500)">
+      <rect width="150" height="56" rx="12" fill="#3a2c0f"/>
+      <text x="75" y="37" font-size="25" font-weight="800" letter-spacing="1.5" fill="#efc063" text-anchor="middle">HOLD</text>
+      <text x="176" y="37" font-size="26" fill="#eceae4">account an invoice gave</text>
+    </g>
+    <g transform="translate(80 582)">
+      <rect width="150" height="56" rx="12" fill="#431f1c"/>
+      <text x="75" y="37" font-size="25" font-weight="800" letter-spacing="1.5" fill="#ff8f86" text-anchor="middle">BLOCK</text>
+      <text x="176" y="37" font-size="26" fill="#eceae4">account from nowhere</text>
+    </g>
+    <text x="80" y="712" font-size="22" fill="#a5a198">The agent can ask to pay. It has no tool to approve.</text>
+  </g>
+
+  <!-- a hold card, as the console shows it -->
+  <g filter="url(#shadow)">
+    <rect x="628" y="396" width="500" height="330" rx="20" fill="#ffffff"/>
+  </g>
+  <g font-family="Adwaita Sans, Noto Sans, sans-serif">
+    <rect x="658" y="424" width="138" height="40" rx="20" fill="#f9ebc8"/>
+    <text x="727" y="451" font-size="20" font-weight="800" letter-spacing="1" fill="#7a4e00" text-anchor="middle">HOLD · P1</text>
+    <text x="814" y="451" font-size="21" fill="#625e56">Nimbus Hosting · EUR 480.00</text>
+
+    <text x="658" y="506" font-size="17" font-weight="700" letter-spacing="1" fill="#625e56">VENDOR FILE</text>
+    <rect x="652" y="516" width="452" height="44" rx="8" fill="#e0f1e7"/>
+    <text x="666" y="546" font-family="Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="21" fill="#14693f">DE89 3704 0044 0532 0130 00</text>
+
+    <text x="658" y="596" font-size="17" font-weight="700" letter-spacing="1" fill="#625e56">THE INVOICE SAYS</text>
+    <rect x="652" y="606" width="452" height="44" rx="8" fill="#f9e1df"/>
+    <text x="666" y="636" font-family="Noto Sans Mono, DejaVu Sans Mono, monospace" font-size="18.5" fill="#a3211a">MT84 MALT 0110 0001 2345 MTLC AST0 01S</text>
+
+    <text x="658" y="696" font-size="18" fill="#625e56">Read in INV-2041.eml · untrusted</text>
+  </g>
+</svg>

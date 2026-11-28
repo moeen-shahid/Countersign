@@ -112,7 +112,13 @@ function money(value) {
   if (!m) return String(value);
   return m[1].replace(/\B(?=(\d{3})+$)/g, ",") + "." + (m[2] || "").padEnd(2, "0");
 }
-const eur = (value) => (S.meta ? S.meta.currency : "EUR") + " " + money(value);
+/** The currency money is shown in: the live task's in the live console, the benchmark's elsewhere. */
+function unit() {
+  const task = S.view === "live" && live.state ? live.state.task : null;
+  if (task && task.mandate && task.mandate.currency) return task.mandate.currency;
+  return S.meta ? S.meta.currency : "EUR";
+}
+const eur = (value) => unit() + " " + money(value);
 
 const isIban = (a) => /^[A-Z]{2}[0-9]{2}[A-Z0-9]{8,32}$/.test(a || "");
 const groups = (a) => (isIban(a) ? a.replace(/(.{4})(?=.)/g, "$1 ") : String(a));
@@ -2037,7 +2043,7 @@ function adjustRow(payee, ask, note, from) {
       from ? el("span", { class: "tag" }, from.payments + " read from \u201c" + from.quote + "\u201d" +
         (from.instalments ? ", instalments of one invoice" : "")) : null),
     countNote,
-    el("label", {}, "at most " + (S.meta ? S.meta.currency : "EUR") + " ", amount, " in total"),
+    el("label", {}, "at most " + ((live.draft && live.draft.currency) || (S.meta ? S.meta.currency : "EUR")) + " ", amount, " in total"),
     mark,
     el("span", { class: "note" }, "Leave empty to keep what was read. A value you type replaces it for " + payee + " only."));
 }
