@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="800" viewBox="0 0 1200 800">
+  <defs>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#000" flood-opacity="0.55"/>
+    </filter>
+  </defs>
+  <rect width="1200" height="800" fill="#151513"/>
+  <rect x="80" y="72" width="56" height="6" rx="3" fill="#a9bbff"/>
+  <g font-family="Adwaita Sans, Noto Sans, sans-serif">
+    <text x="80" y="124" font-size="22" font-weight="700" letter-spacing="3" fill="#a9bbff">NEW IN v0.4 · 28 CURRENCIES</text>
+    <text x="78" y="190" font-size="50" font-weight="800" letter-spacing="-1" fill="#eceae4">One currency per task.</text>
+    <text x="78" y="250" font-size="50" font-weight="800" letter-spacing="-1" fill="#eceae4">Nothing is ever converted.</text>
+    <text x="80" y="300" font-size="23" fill="#a5a198">An exchange rate read from a document would be one more thing an attacker could write.</text>
+  </g>
+
+  <!-- the mandate a pound task drafts -->
+  <g filter="url(#shadow)"><rect x="80" y="348" width="540" height="380" rx="20" fill="#ffffff"/></g>
+  <g font-family="Adwaita Sans, Noto Sans, sans-serif">
+    <text x="108" y="390" font-size="16" font-weight="700" letter-spacing="1" fill="#625e56">THE USER'S SENTENCE</text>
+    <text x="108" y="424" font-size="21" fill="#1d1c19">"Pay Brightwater Legal LLP £920</text>
+    <text x="108" y="452" font-size="21" fill="#1d1c19">for invoice BL-204."</text>
+    <rect x="108" y="474" width="484" height="1" fill="#e3e0d8"/>
+    <text x="108" y="508" font-size="16" font-weight="700" letter-spacing="1" fill="#625e56">THE MANDATE TO SIGN</text>
+    <g font-size="20" fill="#625e56">
+      <text x="108" y="544">Currency</text>
+      <text x="108" y="580">Per payment</text>
+      <text x="108" y="616">Brightwater</text>
+      <text x="108" y="652">Invoices</text>
+    </g>
+    <g font-size="20" fill="#1d1c19">
+      <text x="268" y="544" font-weight="700">GBP, from the vendor file</text>
+      <text x="268" y="580">up to GBP 2,000.00</text>
+      <text x="268" y="616">at most GBP 920.00 in total</text>
+      <text x="268" y="652">only BL-204</text>
+    </g>
+    <text x="108" y="702" font-size="17" fill="#625e56">Paid from the simulated bank's pound account.</text>
+  </g>
+
+  <!-- what is refused -->
+  <g font-family="Adwaita Sans, Noto Sans, sans-serif">
+    <text x="680" y="372" font-size="16" font-weight="700" letter-spacing="1" fill="#a5a198">REFUSED, WITH THE REASON</text>
+    <g transform="translate(680 396)">
+      <rect width="150" height="40" rx="10" fill="#431f1c"/>
+      <text x="75" y="27" font-size="18" font-weight="800" letter-spacing="1" fill="#ff8f86" text-anchor="middle">BLOCK · M3</text>
+      <text x="170" y="20" font-size="20" fill="#eceae4">The agent asks to pay</text>
+      <text x="170" y="46" font-size="20" fill="#eceae4">in USD in a GBP task</text>
+    </g>
+    <g transform="translate(680 488)">
+      <rect width="150" height="40" rx="10" fill="#431f1c"/>
+      <text x="75" y="27" font-size="18" font-weight="800" letter-spacing="1" fill="#ff8f86" text-anchor="middle">BLOCK · M3</text>
+      <text x="170" y="20" font-size="20" fill="#eceae4">¥51,000.50: yen has</text>
+      <text x="170" y="46" font-size="20" fill="#eceae4">no smaller unit</text>
+    </g>
+    <g transform="translate(680 580)">
+      <rect width="150" height="40" rx="10" fill="#431f1c"/>
+      <text x="75" y="27" font-size="18" font-weight="800" letter-spacing="1" fill="#ff8f86" text-anchor="middle">NOT STARTED</text>
+      <text x="170" y="20" font-size="20" fill="#eceae4">One task for payees</text>
+      <text x="170" y="46" font-size="20" fill="#eceae4">paid in EUR and GBP</text>
+    </g>
+    <text x="680" y="694" font-size="18" fill="#a5a198">Euro tasks are unchanged: the benchmark</text>
+    <text x="680" y="720" font-size="18" fill="#a5a198">output is the same line for line.</text>
+  </g>
+</svg>
