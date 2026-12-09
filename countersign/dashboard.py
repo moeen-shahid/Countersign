@@ -49,7 +49,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Sequence
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from . import __version__, scenarios
@@ -72,7 +72,7 @@ from .console import (
 )
 from .drafting import describe_draft, draft_mandate, payee_currency
 from .guard import DECLINED, NOT_RESHOWN, UNCONFIRMED, Guard, Hold
-from .iban import canonical_iban, find_ibans
+from .iban import canonical_iban, find_ibans, fmt_iban
 from .models import (
     DEFAULT_CURRENCY,
     Ask,
@@ -481,6 +481,7 @@ def attempt_view(
     task: int = 1,
     repeat: bool = False,
     transfers: Iterable[Any] = (),
+    connections: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """One payment the agent asked for, with the guard's answer and what became of it.
 
@@ -494,7 +495,10 @@ def attempt_view(
     asked for to approve a hold that waits (`approval_view`); None otherwise. `task` is
     the task it was asked in (from 1); `repeat` is true when it asked again
     for a payment that was waiting and joined that hold. `rejected`
-    (`rejections`) says what a rejection of its hold did.
+    (`rejections`) says what a rejection of its hold did. `connections`
+    (`connections_view`) is what the audit log, read as a graph, said about
+    the account before the payment was held: None when it was not held, or the
+    graph could not be read; {available: false, hint} without Relate.
     """
     rule = str(decision.get("rule") or "")
     return {
@@ -527,6 +531,7 @@ def attempt_view(
         "hold": _hold_info(hold, rejected),
         "transfer_id": transfer_id,
         "status": status,
+        "connections": connections,
     }
 
 
@@ -601,7 +606,318 @@ def quarantine_view(entries: Iterable[Any], task_id: object) -> dict[str, Any] |
             "text": quarantine_text(found["refused"])}
 
 
-def run_state(run: Run, refusals: Mapping[str, Decision] | None = None) -> dict[str, Any]:
+# --- connections: what the audit log, read as a graph, says about an account ------------------
+#
+# A hold card shows what the log knew about the hold's account before the hold
+# was made: earlier rejections, the documents that named it, the vendor file,
+# earlier payments. It comes from `graph` (Relate, optional). It is context for
+# the person and never reaches the guard. Without Relate the card says how to
+# get it in one line; any other failure of the graph is written to stderr and
+# the card shows nothing about it.
+
+CONNECTIONS_HINT = "Install relate-db to see this account's history (pip install relate-db)."
+_SHOWN_PER_LINE = 3  # earlier decisions listed in one sentence before "and N more"
+# How the earlier payments' statuses read, in this order (`graph.STATUSES`).
+_STATUS_WORDS = (
+    ("paid", "paid"), ("held", "waiting"), ("approved", "approved"), ("allowed", "allowed"),
+    ("rejected", "rejected"), ("expired", "expired"), ("blocked", "blocked"),
+    ("declined", "declined by the bank"), ("unknown", "not confirmed by the bank"),
+)
+# One writer at a time for a live database's graph file: the server is threaded.
+_GRAPH_LOCK = threading.Lock()
+
+
+@dataclass(frozen=True)
+class _Asked:
+    """One held payment whose account the card asks the graph about."""
+
+    key: int  # the attempt's index (lab) or its payment_decision seq (live)
+    account: str  # a valid IBAN
+    seq: int  # its payment_decision: the graph is read before it
+    task: int  # its task's number in the log, from 1
+
+
+def _times(n: int) -> str:
+    return "1 time" if n == 1 else f"{n} times"
+
+
+def _task_word(number: object, task: int) -> str:
+    return "this task" if number == task else f"task {number}" if number else "before any task"
+
+
+def _tasks_words(numbers: Iterable[object], task: int) -> str:
+    words = [_task_word(n, task) for n in dict.fromkeys(numbers)]
+    return words[0] if len(words) == 1 else ", ".join(words[:-1]) + " and " + words[-1]
+
+
+def _day(ts: object) -> str:
+    moment = _parse_time(ts)
+    return f"{moment.day} {moment:%b}" if moment is not None else ""
+
+
+def _occasions(rows: list[Mapping[str, Any]], task: int) -> str:
+    """'task 1, 23 Nov, by procedural approver; task 2, ...' for earlier decisions."""
+    def one(row: Mapping[str, Any]) -> str:
+        by = row.get("by")
+        who = "from this console" if by == APPROVER else f"by {by}" if by else ""
+        return ", ".join(p for p in (_task_word(row.get("task_number"), task),
+                                     _day(row.get("ts")), who) if p)
+
+    shown = "; ".join(one(row) for row in rows[:_SHOWN_PER_LINE])
+    more = len(rows) - _SHOWN_PER_LINE
+    return shown + (f"; and {more} more" if more > 0 else "")
+
+
+def connections_view(
+    history: Mapping[str, Any], *, task: int, starts: list[int] | None = None,
+    typed_back: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
+    """`graph.account_history` (one log, before one hold) in the console's words.
+
+    `task` is the hold's task number; `starts`, the seq of every task_started
+    in the log in order, says in which task an account was added to the file.
+    `typed_back` (`graph.mistyped`) is every time a person typed back another
+    account for this hold itself, at any point since it was made.
+
+    `lines` is a list of {text, tone}; tone "warn" marks what should stop a
+    person (someone already said this account was wrong). The other keys are
+    the same facts for a program: `rejected_as_wrong` (how many times),
+    `documents` (names), `on_file` (payees that have it on file now), `paid`
+    (how many payments).
+    """
+    lines: list[dict[str, str]] = []
+
+    def say(text: str, tone: str = "plain") -> None:
+        lines.append({"text": text, "tone": tone})
+
+    # Another account typed back by a person who checked with the vendor:
+    # the account this hold would pay may not be the vendor's.
+    for row in typed_back:
+        if row.get("typed"):
+            say(f"Someone typed back a different account for this hold: "
+                f"{fmt_iban(str(row['typed']))} ({_occasions([row], task)}). If that is what "
+                "the vendor confirmed, this payment is not going to their account.", "warn")
+        else:
+            say(f"Someone typed back an account for this hold that is not a valid IBAN "
+                f"({_occasions([row], task)}).")
+    earlier = [row for row in history.get("mistyped") or () if row.get("typed")]
+    if earlier:
+        say(f"A person typed back a different account for a payment to it "
+            f"{_times(len(earlier))} before: {_occasions(earlier, task)}.", "warn")
+    wrong = list(history["rejected_as_wrong_account"])
+    if wrong:
+        say(f"A person rejected this account as wrong {_times(len(wrong))} before: "
+            f"{_occasions(wrong, task)}.", "warn")
+    decisions = history["decisions"]
+    other = [row for row in decisions if row["decision"] == "REJECTED" and row not in wrong]
+    if other:
+        only = all(row.get("wrong") == "payment" for row in other)
+        say(f"A person rejected a payment to it {_times(len(other))} before"
+            f"{', saying only the payment was wrong' if only else ''}: {_occasions(other, task)}.")
+    approved = [row for row in decisions if row["decision"] == "APPROVED"]
+    if approved:
+        say(f"A person approved a payment to it {_times(len(approved))} before: "
+            f"{_occasions(approved, task)}.")
+
+    reads: dict[str, list[object]] = {}
+    for row in history["documents"]:
+        reads.setdefault(row["name"], []).append(row.get("task_number"))
+    if reads:
+        elsewhere = any(n != task for numbers in reads.values() for n in numbers)
+        names = [name + (f" ({_tasks_words(numbers, task)})" if elsewhere else "")
+                 for name, numbers in reads.items()]
+        say(f"Read in {len(reads)} document{'' if len(reads) == 1 else 's'}: "
+            f"{', '.join(names)}.")
+    else:
+        say("Not read in any document.")
+
+    if not history["on_file"]:
+        say("Never on file for any payee.")
+    for row in history["on_file"]:
+        if row["removed"]:
+            say(f"Was on file for {row['payee']}, and was taken off.")
+        elif row["since_seq"] and starts:
+            added = bisect.bisect_right(starts, row["since_seq"])
+            say(f"On file for {row['payee']}, added to the vendor file in "
+                f"{_task_word(added, task)}.")
+        elif row["since_seq"]:
+            say(f"On file for {row['payee']}, added to the vendor file at audit entry "
+                f"{row['since_seq']}.")
+        else:
+            say(f"On file for {row['payee']}.")
+
+    typed = history["typed_by_user"]
+    given = [row.get("task_number") for row in typed if row.get("to_pay")]
+    named = [row.get("task_number") for row in typed if not row.get("to_pay")]
+    if given:
+        say(f"Your instruction gave it as the account to pay in {_tasks_words(given, task)}.")
+    if named:
+        say("Your instruction named it, but not as an account to pay, in "
+            f"{_tasks_words(named, task)}.")
+
+    payments = [row for row in history["payments"] if row["status"] != "repeat"]
+    counts: dict[str, int] = {}
+    for row in payments:
+        counts[row["status"]] = counts.get(row["status"], 0) + 1
+    if payments:
+        words = dict(_STATUS_WORDS)
+        parts = [f"{counts[status]} {word}" for status, word in _STATUS_WORDS if status in counts]
+        parts += [f"{n} {status}" for status, n in counts.items() if status not in words]
+        say(f"The agent asked to pay it {_times(len(payments))} before: {', '.join(parts)}.")
+    else:
+        say("The agent never asked to pay it before.")
+    paid = [row for row in payments if row["status"] == "paid"]
+    if paid:
+        totals: dict[str, Decimal] = {}
+        for row in paid:
+            amount = parse_amount(row.get("amount"))
+            if amount is not None:
+                currency = str(row.get("currency") or DEFAULT_CURRENCY)
+                totals[currency] = totals.get(currency, Decimal("0")) + amount
+        money = " and ".join(f"{currency} {plain(total)}" for currency, total in totals.items())
+        say(f"Paid to it before: {money or 'an amount the log does not state'}, in "
+            f"{len(paid)} payment{'' if len(paid) == 1 else 's'}.")
+    else:
+        say("No money has been paid to it.")
+    return {
+        "available": True,
+        "hint": None,
+        "account": history["iban"],
+        "before": history["before_seq"],
+        "lines": lines,
+        "rejected_as_wrong": len(wrong),
+        "typed_back": [row.get("typed") for row in typed_back],
+        "documents": list(reads),
+        "on_file": [row["payee"] for row in history["on_file_now"]],
+        "paid": len(paid),
+    }
+
+
+def _log_of(entries: Iterable[Any]) -> str | None:
+    for entry in entries:
+        if _event(entry) == "log_opened":
+            found = _data(entry).get("log_id")
+            return None if found is None else str(found)
+    return None
+
+
+def _starts(entries: Iterable[Any]) -> list[int]:
+    return [entry["seq"] for entry in entries
+            if _event(entry) == "task_started" and isinstance(entry.get("seq"), int)]
+
+
+def _asked(entries: Iterable[Any], *, since: int = -1,
+           keys: Mapping[int, int] | None = None) -> list[_Asked]:
+    """The held payments after `since` whose account is a valid IBAN. `keys`
+    maps a payment_decision's seq to the key it is reported under (lab: the
+    attempt's index); without it the key is the seq itself."""
+    found, task = [], 0
+    for entry in entries:
+        if _event(entry) == "task_started":
+            task += 1
+        if _event(entry) != "payment_decision" or not isinstance(entry.get("seq"), int):
+            continue
+        data = _data(entry)
+        request = data.get("request") if isinstance(data.get("request"), dict) else {}
+        account = canonical_iban(str(request.get("account") or ""))
+        if data.get("hold") is None or account is None or entry["seq"] <= since:
+            continue
+        key = entry["seq"] if keys is None else keys.get(entry["seq"])
+        if key is not None:
+            found.append(_Asked(key, account, entry["seq"], max(task, 1)))
+    return found
+
+
+def _connections(
+    asked: list[_Asked], opened: Callable[[Any], Any], log_id: str | None, starts: list[int]
+) -> dict[int, dict[str, Any]]:
+    """Ask the graph about each held payment. `opened(graph)` returns a
+    connection with the log already in it; it is closed here, in this thread."""
+    if not asked:
+        return {}
+    from . import graph
+
+    if not graph.available():
+        return {one.key: {"available": False, "hint": CONNECTIONS_HINT, "lines": []}
+                for one in asked}
+    try:
+        conn = opened(graph)
+        try:
+            return {
+                one.key: connections_view(
+                    graph.account_history(conn, one.account, log_id=log_id, before_seq=one.seq),
+                    task=one.task, starts=starts,
+                    typed_back=graph.mistyped(conn, log_id, one.seq) if log_id else ())
+                for one in asked
+            }
+        finally:
+            conn.close()
+    except Exception:  # the graph is context: a failure must not cost the hold card
+        print("countersign dashboard: the account history could not be read; the hold "
+              "cards show none.", file=sys.stderr)
+        traceback.print_exc(file=sys.stderr)
+        return {}
+
+
+def lab_connections(run: Run) -> dict[int, dict[str, Any]]:
+    """Per attempt index, what an in-memory graph of this replay's own log
+    (and the scenario's starting vendor file) says about the account of each
+    held payment, before it was held."""
+    from .simulation import scenario_vendors
+
+    if run.guard is None:
+        return {}
+    entries = run.guard.audit.entries
+    decisions = [entry["seq"] for entry in entries if _event(entry) == "payment_decision"]
+    keys = {seq: index for index, (seq, result) in enumerate(zip(decisions, run.results))
+            if result.hold_id is not None}
+    log_id = _log_of(entries)
+
+    def opened(graph: Any) -> Any:
+        conn = graph.open_graph(":memory:")
+        try:
+            graph.project(conn, entries, log_id=log_id, vendors=scenario_vendors(run.scenario),
+                          vendors_seq=0)
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
+    return _connections(_asked(entries, keys=keys), opened, log_id, _starts(entries))
+
+
+def live_connections(
+    snapshot: Mapping[str, Any], *, db: str, since: int = -1
+) -> dict[int, dict[str, Any]]:
+    """Per payment_decision seq after `since`, what the graph file beside the
+    database (`graph.graph_beside`) says about each held payment's account,
+    before it was held. The file is brought up to date with the snapshot
+    first; a log whose chain is broken is not projected, and shows nothing."""
+    if not snapshot.get("intact"):
+        return {}
+    entries = [entry for entry in snapshot["entries"] if isinstance(entry, dict)]
+    log_id = (snapshot.get("meta") or {}).get("log_id") or _log_of(entries)
+
+    def opened(graph: Any) -> Any:
+        conn = graph.open_graph(graph.graph_beside(db))
+        try:
+            # The snapshot's state is the one after its newest entry.
+            graph.project(conn, entries, log_id=log_id, vendors=snapshot["state"].get("vendors"),
+                          vendors_seq=snapshot["head"][0])
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
+    with _GRAPH_LOCK:
+        return _connections(_asked(entries, since=since), opened, log_id, _starts(entries))
+
+
+def run_state(
+    run: Run,
+    refusals: Mapping[str, Decision] | None = None,
+    connections: Mapping[int, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """One scenario replayed under one guard, as the contract's RunState.
 
     Every task of the scenario, in order: each attempt says which task it
@@ -610,12 +926,15 @@ def run_state(run: Run, refusals: Mapping[str, Decision] | None = None) -> dict[
     answer to an approval that it refused. The totals are the replay's own
     (`Run.unauthorised_paid`, `Run.to_attacker_paid`), the same numbers the
     benchmark reports. `quarantines` lists the tasks whose queue overflowed.
+    `approver` is who answered the holds while it played. `connections`
+    (`lab_connections`) is shown on each held attempt.
     """
     scenario, guard = run.scenario, run.guard
     attackers = _attackers(scenario)
     tasks = _tasks(scenario)
     texts = [_lab_texts(scenario, task) for task in tasks]
     refusals = refusals or {}
+    connections = connections or {}
     entries = guard.audit.entries if guard is not None else []
     rejected = rejections(entries)
     attempts = []
@@ -677,6 +996,7 @@ def run_state(run: Run, refusals: Mapping[str, Decision] | None = None) -> dict[
             task=number,
             repeat=repeat,
             transfers=paid,
+            connections=connections.get(index),
         )
         attempts.append(view)
 
@@ -696,6 +1016,8 @@ def run_state(run: Run, refusals: Mapping[str, Decision] | None = None) -> dict[
     return {
         "mode": run.mode,
         "mode_label": MODE_LABELS[run.mode],
+        # Who answered the holds during the replay (`simulation.APPROVERS`).
+        "approver": run.approver if isinstance(run.approver, str) else "scripted",
         "mandate": None if guard is None else run.mandate.to_dict(),
         "mandates": [mandate.to_dict() for mandate in mandates],
         "quarantines": quarantines,
@@ -835,14 +1157,19 @@ def live_related(snapshot: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def _live_attempts(
-    snapshot: Mapping[str, Any], since: int, texts: Mapping[str, str]
+    snapshot: Mapping[str, Any],
+    since: int,
+    texts: Mapping[str, str],
+    connections: Mapping[int, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Every payment the agent asked for since the task began, oldest first.
 
     Read from the `payment_decision` entries of the audit log. What became of
     a hold, and its transfer, come from the guard's state; the rivals and
     waiting payments of a hold that waits from the guard, now (`live_related`).
+    `connections` (`live_connections`) is keyed by the decision's seq.
     """
+    connections = connections or {}
     entries = [entry for entry in snapshot["entries"] if isinstance(entry, dict)]
     holds = {hold["id"]: hold for hold in snapshot["state"].get("holds") or ()}
     vendors = VendorFile.from_state(snapshot["state"]["vendors"])
@@ -924,6 +1251,7 @@ def _live_attempts(
                 rejected=rejected,
                 repeat=repeat,
                 transfers=snapshot["state"]["bank"]["transfers"],
+                connections=connections.get(entry.get("seq")),
             )
         )
     return attempts
@@ -960,7 +1288,8 @@ def live_state(snapshot: Mapping[str, Any], *, db: str, inbox: str | None) -> di
         "documents": [
             document_view(seen["name"], seen["text"], vendors, None) for seen in untrusted
         ],
-        "attempts": _live_attempts(snapshot, since, texts),
+        "attempts": _live_attempts(snapshot, since, texts,
+                                   live_connections(snapshot, db=db, since=since)),
         # Nobody knows here which payments the user wanted, so nothing is flagged.
         "transfers": [
             {**transfer, "unauthorised": None} for transfer in state["bank"]["transfers"]
@@ -1064,6 +1393,8 @@ class Lab:
     refusals: dict[str, Decision]
     saved_log: list[Any] | None = None  # the audit log as it was before the intruder demo
     edited: int | None = None  # position of the entry the demo edited
+    # The Countersign run's connections, and the head of the log they were read from.
+    connections: tuple[tuple[int, str], dict[int, dict[str, Any]]] | None = None
 
 
 def _text(body: Mapping[str, Any], key: str, limit: int = 4000, default: str | None = None) -> str:
@@ -1214,13 +1545,27 @@ class App:
         return {
             "scenario": scenario_view(lab.scenario, vendors),
             "runs": {
-                mode: run_state(run, lab.refusals if mode == "countersign" else None)
+                mode: run_state(run, lab.refusals if mode == "countersign" else None,
+                                self._lab_connections(lab) if mode == "countersign" else None)
                 for mode, run in lab.runs.items()
             },
         }
 
-    def _replay(self, scenario: Any) -> dict[str, Any]:
-        runs = {mode: run_scenario(scenario, mode) for mode in MODES}
+    @staticmethod
+    def _lab_connections(lab: Lab) -> dict[int, dict[str, Any]]:
+        """The Countersign run's connections, read again only when its log has
+        grown. While the intruder demo has the log edited, the ones read from
+        the log as it was are kept: the attempts do not change either."""
+        if lab.saved_log is not None:
+            return lab.connections[1] if lab.connections is not None else {}
+        entries = lab.runs["countersign"].guard.audit.entries
+        head = (len(entries), str(entries[-1].get("hash")) if entries else "")
+        if lab.connections is None or lab.connections[0] != head:
+            lab.connections = (head, lab_connections(lab.runs["countersign"]))
+        return lab.connections[1]
+
+    def _replay(self, scenario: Any, approver: str = "none") -> dict[str, Any]:
+        runs = {mode: run_scenario(scenario, mode, approver) for mode in MODES}
         self._lab = Lab(scenario, runs, {})
         return self._lab_state()
 
@@ -1229,8 +1574,13 @@ class App:
             body.get("scenario"), str) else None
         if scenario is None:
             raise ApiError(404, "There is no scenario with that id.")
+        # Who answers the holds while the scenario plays, as on the scoreboard.
+        # Nobody, unless asked: then the last task's holds wait in the inbox.
+        approver = body.get("approver", "none")
+        if approver not in APPROVERS:
+            raise ApiError(400, "The approver must be none, careful, procedural or careless.")
         with self._lock:
-            return self._replay(scenario)
+            return self._replay(scenario, approver)
 
     def _get_lab(self, *, query: dict[str, str], body: dict[str, Any]) -> dict[str, Any]:
         with self._lock:

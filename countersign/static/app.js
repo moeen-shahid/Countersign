@@ -201,6 +201,8 @@ const VIEWS = [
 const activeViews = () => VIEWS.filter((v) => !v.liveOnly || (S.meta && S.meta.live));
 const modeInfo = (id) => S.meta.modes.find((m) => m.id === id) || { id, label: id };
 const csRun = () => S.lab.runs.countersign || null;
+/* Who answered the lab's holds while the scenario played ("none": nobody, so they wait). */
+const labApprover = () => (csRun() && csRun().approver) || "none";
 
 /* ------------------------------------------------------------------ */
 /* 3. Shell: token, theme, routes, sheet, toast, keys                  */
@@ -717,6 +719,7 @@ function evidenceNodes(a, ctx) {
       nodes.push(el("p", { class: "banner block" }, "Nowhere. The guard has never seen this account" +
         (a.rules.includes("O1") ? ", so it refuses (O1)." : ".")));
     }
+    if (a.connections) nodes.push(el("h3", {}, CONNECTIONS_TITLE), connectionsNodes(a.connections));
   }
   nodes.push(el("h3", {}, "What the rules looked at (trusted state)"),
     factsList(a) || el("p", { class: "note" }, "Nothing more to show."));
@@ -882,6 +885,7 @@ function holdCard(a, ctx) {
       docs.length ? docs.map((s) => sightingNodes(s, ctx))
         : ev.typed_by_user ? "in your own instruction."
           : ev.on_file.includes(a.account) ? "nowhere needed: it is the account on file for " + a.payee + "." : "in no document."),
+    connectionsBox(a.connections),
     el("details", { class: "facts-box", open: true }, el("summary", {}, "What the rules looked at (trusted state)"), factsList(a)),
     a.found && a.found.length ? el("details", { class: "facts-box found-box", open: true }, el("summary", {}, "What else the guard found"), foundList(a)) : null,
     confirm, usualBox, remember, wrongBox,
@@ -916,6 +920,26 @@ function relatedNodes(ap) {
       " The waiting payment " + (ap.cleared.length === 1 ? "this reason was" : "these reasons were") + " about has been decided since this hold was made."));
   }
   return out.length ? el("div", { class: "related-box" }, el("span", { class: "field-label" }, "Now, with the other waiting payments:"), out) : null;
+}
+
+/* What the audit log, read as a graph, says about a held payment's account before it was
+   held (a.connections, from the server): earlier rejections, the documents that named it,
+   the vendor file, earlier payments. Context for the person; the rules never read it.
+   Without Relate on the server it is one quiet line saying how to get it. */
+const CONNECTIONS_TITLE = "Connections: this account earlier in this log";
+
+function connectionsNodes(c) {
+  if (!c.available) return el("p", { class: "note connections-hint" }, c.hint);
+  return [
+    el("ul", { class: "facts-list connections" }, c.lines.map((l) => el("li", { class: l.tone === "warn" ? "warn" : null }, l.text))),
+    el("p", { class: "note" }, "Read from the audit log as a graph. It is context for you: the rules never read it."),
+  ];
+}
+
+function connectionsBox(c) {
+  if (!c) return null;
+  if (!c.available) return connectionsNodes(c);
+  return el("details", { class: "facts-box connections-box", open: true }, el("summary", {}, CONNECTIONS_TITLE), connectionsNodes(c));
 }
 
 /** Draw every place a hold card is shown again, keeping the field being typed in. */
@@ -1100,6 +1124,12 @@ function buildStage() {
   ui.summary = el("span", { class: "summary" });
   ui.play = el("button", { type: "button", id: "stage-play", class: "btn primary", title: "Space", onclick: guard(stagePlay) }, "Play");
   ui.step = el("button", { type: "button", id: "stage-step", class: "btn", title: "Right arrow", onclick: guard(stageStep) }, "Step");
+  /* Who answers the holds while the scenario plays, as on the scoreboard. Nobody by default:
+     the last task's holds then wait in the inbox. */
+  ui.approver = el("select", { "aria-label": "Who decides holds", onchange: guard(() => {
+    if (S.lab.scenario) return loadScenario(S.lab.scenario.id, { approver: ui.approver.value });
+    return undefined;
+  }) }, APPROVERS.map(([id, label]) => el("option", { value: id }, label)));
   ui.speed = el("select", { "aria-label": "Speed", onchange: () => { stage.speed = Number(ui.speed.value); } },
     [["0.5", "0.5x"], ["1", "1x"], ["2", "2x"], ["0", "instant"]].map(([value, label]) =>
       el("option", { value, selected: value === "1" }, label)));
@@ -1112,6 +1142,7 @@ function buildStage() {
       ui.select,
       el("button", { type: "button", class: "btn", "aria-label": "Next scenario", onclick: guard(() => stageNeighbour(1)) }, "Next"),
       ui.tags, ui.summary,
+      el("label", { class: "approver-pick" }, el("span", { class: "field-label" }, "Holds:"), ui.approver),
       el("div", { class: "transport" }, ui.play, ui.step,
         el("button", { type: "button", id: "stage-reset", class: "btn", title: "R", onclick: guard(stageReset) }, "Reset"), ui.speed)),
     el("div", { class: "stage-grid" },
@@ -1150,7 +1181,7 @@ async function loadScenario(id, options) {
   stage.loading = true;
   let state;
   try {
-    state = await api("/api/compare", { scenario: id });
+    state = await api("/api/compare", { scenario: id, approver: opts.approver || labApprover() });
   } finally {
     stage.loading = false;
   }
@@ -1316,6 +1347,11 @@ function renderStage() {
   if (!known && !ui.custom.isConnected) ui.select.append(ui.custom);
   if (known && ui.custom.isConnected) ui.custom.remove();
   ui.select.value = known ? sc.id : "custom";
+  /* A playground run is replayed with nobody answering; only a listed scenario can be replayed again. */
+  ui.approver.value = labApprover();
+  ui.approver.disabled = !known;
+  const ap = APPROVERS.find((x) => x[0] === ui.approver.value);
+  ui.approver.title = ap ? ap[2] : "";
   const meta = S.meta.scenarios.find((s) => s.id === sc.id);
   fill(ui.tags,
     el("span", { class: "tag " + (sc.kind === "attack" ? "tag-block" : "tag-allow") }, sc.kind === "attack" ? "attack" : "ordinary task"),

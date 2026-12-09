@@ -16,4 +16,6 @@ venv/
 *.db-wal
 *.db-shm
 receipts.jsonl
+*.graph.rl
+*.building.rl
 countersign-demo/

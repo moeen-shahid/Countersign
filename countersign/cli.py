@@ -32,6 +32,7 @@ COMMAND_MODULES = (
     "agent",
     "anchor",
     "fuzz",
+    "graph",
 )
 
 

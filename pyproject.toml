@@ -4,12 +4,16 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "countersign"
-version = "0.4.0"
+version = "0.5.0"
 description = "A payment firewall for AI agents: money only moves if it traces back to what the user asked for."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 dependencies = []
+
+[project.optional-dependencies]
+# The audit-log graph (countersign graph, the console's Connections panel). Nothing else needs it.
+graph = ["relate-db>=1.6"]
 
 [project.scripts]
 countersign = "countersign.__main__:main"

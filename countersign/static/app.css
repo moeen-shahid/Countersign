@@ -126,6 +126,7 @@ main { padding: 8px 12px 28px; }
 .strip select.scenario { flex: 0 1 300px; }
 .strip .summary { flex: 1 1 200px; min-width: 0; color: var(--muted); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .strip .transport { display: flex; gap: 6px; align-items: center; margin-left: auto; }
+.strip .approver-pick { display: inline-flex; gap: 5px; align-items: center; }
 .stage-grid { display: grid; gap: 10px; }
 .stage-left { display: grid; gap: 10px; min-width: 0; align-content: start; }
 .quote { font-size: 15.5px; font-weight: 500; margin-bottom: 7px; overflow-wrap: anywhere; }
@@ -295,6 +296,10 @@ main { padding: 8px 12px 28px; }
 .reject-choice label { font-size: 12.5px; overflow-wrap: anywhere; }
 .reject-choice label strong { font-weight: 700; }
 .found-box summary { color: var(--hold); }
+/* Connections: what the audit log, read as a graph, said about the account before the hold. */
+.connections-box summary { color: var(--accent); }
+.connections li.warn { color: var(--block); font-weight: 600; }
+.connections-hint { margin: 4px 0; }
 .quarantine strong { text-transform: uppercase; letter-spacing: 0.03em; }
 .tools-chip { font-size: 12px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 5px; margin-bottom: 10px; background: var(--bg); }
 
