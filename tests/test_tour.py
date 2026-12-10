@@ -33,6 +33,20 @@ NEEDS_RELATE = unittest.skipUnless(graph.available(), "relate-db is not installe
 ANSI = re.compile(r"\x1b\[")
 
 
+def joined(text: str) -> list[str]:
+    """Lines with shell continuations put back together, without indents."""
+    lines: list[str] = []
+    going = False
+    for line in text.splitlines():
+        part = line.strip()
+        if going:
+            lines[-1] += " " + part.removesuffix(" \\")
+        else:
+            lines.append(part.removesuffix(" \\"))
+        going = part.endswith(" \\")
+    return lines
+
+
 class FakeTerminal(io.StringIO):
     def isatty(self) -> bool:
         return True
@@ -91,6 +105,21 @@ class WithoutRelateTests(unittest.TestCase):
 
 
 class ScreenTests(unittest.TestCase):
+    def test_a_long_command_is_folded_with_shell_continuations(self):
+        words = ["python3 -m countersign graph trace", "H003", "--scenario ho-b-07",
+                 "--graph /" + "x" * 30 + "/countersign.rl"]
+        lines = tour._shell(words)
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[0].endswith(" \\"))
+        self.assertTrue(lines[1].startswith("    --graph /"))
+        self.assertEqual(joined("\n".join(lines)), [" ".join(words)])
+        for line in lines:
+            self.assertLessEqual(len(line), 76)
+        self.assertEqual(tour._shell(["relate", "-d graph/countersign.rl", "--read-only"]),
+                         ["relate -d graph/countersign.rl --read-only"])
+        long = tour._shell(["relate", "-d /" + "y" * 90, "--read-only"])
+        self.assertEqual(long, ["relate \\", "    -d /" + "y" * 90 + " \\", "    --read-only"])
+
     def test_paragraphs_fit_the_width_and_never_break_an_iban(self):
         out = io.StringIO()
         screen = tour.Screen(width=60)
@@ -418,11 +447,64 @@ class TerminalTests(unittest.TestCase):
                     tour.step_next(tour.Screen(), shown, tour.find_store())
             finally:
                 os.chdir(here)
-        commands = [line for line in out.getvalue().splitlines() if "countersign graph " in line]
+        commands = [line for line in joined(out.getvalue()) if "countersign graph " in line]
         self.assertEqual(len(commands), 3)
         for line in commands:
-            self.assertIn(f"--graph {COMMITTED}", line)
+            self.assertTrue(line.endswith(f"--graph {COMMITTED}"), line)
         self.assertNotIn("--graph", default.getvalue())
+        relate = [line for line in joined(out.getvalue()) if line.startswith("relate ")]
+        self.assertEqual(len(relate), 2)
+        for line in relate:
+            self.assertIn(f"-d {COMMITTED} --read-only", line)
+        self.assertTrue(relate[1].endswith(f"< {tour.REPO_QUERIES}"))
+        for line in out.getvalue().splitlines():
+            if len(line) > 80:  # only a path too long to fit on any line
+                self.assertEqual(len(line.split()), 2, line)
+                self.assertTrue(line.split()[1].startswith("/"), line)
+
+    def test_step_five_offers_relate_only_on_a_store_step_four_opened(self):
+        shown = {"scenario": tour.REPEATED, "task": 3, "status": "held", "payment": 5,
+                 "hold": "H003", "account": "LT551000011101001099"}
+        with tempfile.TemporaryDirectory() as folder:
+            missing = os.path.join(folder, "missing.rl")
+            for store, opened in ((missing, False), (None, False), (COMMITTED, False)):
+                with self.subTest(store=store), \
+                        mock.patch.dict(os.environ, {graph.GRAPH_ENV: ""}):
+                    out = io.StringIO()
+                    with redirect_stdout(out):
+                        tour.step_next(tour.Screen(), shown, store, opened)
+                    text = out.getvalue()
+                    self.assertNotIn("relate -d", text)
+                    self.assertNotIn("relate query", text)
+                    self.assertIn("once it exists", text)
+                    self.assertIn("once there is a store", " ".join(text.split()))
+                    self.assertNotIn("committed store", text)
+
+    def test_a_missing_COUNTERSIGN_GRAPH_gets_no_relate_lines(self):
+        with tempfile.TemporaryDirectory() as folder:
+            missing = os.path.join(folder, "missing.rl")
+            with mock.patch.dict(os.environ, {graph.GRAPH_ENV: missing}):
+                code, out, _ = run_cli("tour", "--fast")
+        self.assertEqual(code, 0)
+        step = out.split("STEP 5 OF 5")[1]
+        self.assertNotIn(missing, step)
+        self.assertNotIn("relate -d", step)
+
+    def test_no_store_found_gets_no_relate_lines(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.dict(os.environ, {graph.GRAPH_ENV: ""}), \
+                mock.patch.object(tour, "REPO_STORE", os.path.join(folder, "none.rl")):
+            here = os.getcwd()
+            os.chdir(folder)
+            try:
+                code, out, _ = run_cli("tour", "--fast")
+            finally:
+                os.chdir(here)
+        self.assertEqual(code, 0)
+        self.assertIn("There is no graph/countersign.rl here", out)
+        step = out.split("STEP 5 OF 5")[1]
+        self.assertNotIn("relate -d", step)
+        self.assertNotIn("queries.cypher", step)
 
     def test_a_missing_store_is_explained_and_the_tour_goes_on(self):
         with tempfile.TemporaryDirectory() as folder:

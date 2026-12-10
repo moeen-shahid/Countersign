@@ -478,7 +478,24 @@ def step_store(screen: Screen, path: str | None, account: str) -> bool:
 # --- step 5 -------------------------------------------------------------------------------
 
 
-def step_next(screen: Screen, shown: dict[str, Any], store: str | None) -> None:
+def _shell(words: Sequence[str], width: int = 76) -> list[str]:
+    """A command as lines of at most `width` columns where it can be: the words
+    are packed in order, and a full line ends in a shell continuation. A word
+    (a long path) is never split, so a line can still be longer."""
+    lines = [words[0]]
+    for word in words[1:]:
+        if len(lines[-1]) + 1 + len(word) + 2 <= width or not lines[-1].strip():
+            lines[-1] += " " + word
+        else:
+            lines[-1] += " \\"
+            lines.append("    " + word)
+    return lines
+
+
+def step_next(screen: Screen, shown: dict[str, Any], store: str | None,
+              opened: bool = True) -> None:
+    """Step 5. `opened` says whether step 4 could open `store`; the commands
+    that need a store are only offered for one that is there."""
     screen.step(5, "Next: see it yourself")
     rel = shlex.quote(_clean(_shown(store) if store else graph.DEFAULT_GRAPH))
     screen.say("The console, with the Connections panel on a held payment:")
@@ -488,22 +505,30 @@ def step_next(screen: Screen, shown: dict[str, Any], store: str | None) -> None:
                f'marked {shown["status"].upper()} (payment {shown["payment"]}). Its evidence '
                f'sheet lists the earlier rejections under "Connections".', indent=4)
     screen.blank()
-    screen.say("The same answers from the command line:")
+    screen.say("The same answers from the command line" +
+               (":" if opened else ", once there is a store (step 4 says how to build one):"))
     # The graph commands find graph/countersign.rl from here only; name any other store.
-    flag = "" if store is None or os.path.abspath(store) == os.path.abspath(
-        os.environ.get(graph.GRAPH_ENV) or graph.DEFAULT_GRAPH) else f" --graph {rel}"
-    screen.block([
-        f"python3 -m countersign graph trace {shown['hold']} --scenario {shown['scenario']}"
-        f"{flag}",
-        f"python3 -m countersign graph account {shown['account']}{flag}",
-        f"python3 -m countersign graph summary{flag}",
-    ])
+    flag = [] if store is None or os.path.abspath(store) == os.path.abspath(
+        os.environ.get(graph.GRAPH_ENV) or graph.DEFAULT_GRAPH) else [f"--graph {rel}"]
+    lines = _shell(["python3 -m countersign graph trace", shown["hold"],
+                    f"--scenario {shown['scenario']}", *flag])
+    lines += _shell(["python3 -m countersign graph account", shown["account"], *flag])
+    lines += _shell(["python3 -m countersign graph summary", *flag])
+    screen.block(lines)
     screen.blank()
-    installed = "" if shutil.which("relate") else " (installed separately; see the README)"
-    screen.say(f"Relate's own command-line tool{installed}, read-only on the committed store:")
-    screen.block([f"relate -d {rel} --read-only \\",
-                  '    "MATCH (a:Account) RETURN count(a)"',
-                  f"relate query -d {rel} --read-only < {_shown(REPO_QUERIES)}"])
+    if opened and store is not None:
+        installed = "" if shutil.which("relate") else " (installed separately; see the README)"
+        which = "the committed store" if os.path.abspath(store) == REPO_STORE else \
+            "the store from step 4"
+        screen.say(f"Relate's own command-line tool{installed}, read-only on {which}:")
+        lines = _shell(["relate", f"-d {rel}", "--read-only",
+                        '"MATCH (a:Account) RETURN count(a)"'])
+        if os.path.isfile(REPO_QUERIES):
+            lines += _shell(["relate query", f"-d {rel}", "--read-only",
+                             f"< {shlex.quote(_clean(_shown(REPO_QUERIES)))}"])
+        screen.block(lines)
+    else:
+        screen.say("Relate's own command-line tool reads the same store file once it exists.")
     screen.blank()
     screen.say("The whole benchmark, and the six-scene demo of the guard:")
     screen.block(["python3 -m countersign benchmark", "python3 -m countersign demo"])
@@ -534,8 +559,8 @@ def run(color: bool = False, pause: float = 0.0, width: int | None = None,
         return 0
     shown = step_graph(screen)
     path = find_store(store)
-    step_store(screen, path, shown["account"])
-    step_next(screen, shown, path)
+    opened = step_store(screen, path, shown["account"])
+    step_next(screen, shown, path, opened)
     return 0
 
 

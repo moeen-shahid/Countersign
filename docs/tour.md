@@ -29,9 +29,9 @@ python3 -m countersign tour --fast     # no pauses
 |---|---|
 | `--fast` | No pauses. There are none when the output is not a terminal either. |
 | `--no-color` | No colour. A non-empty `NO_COLOR` environment variable does the same, and so does output that is not a terminal. |
-| `--graph PATH` | The store for step 4. By default, `$COUNTERSIGN_GRAPH` if it is set (as the graph commands do), else `graph/countersign.rl` in the current folder, else the one in the checkout the code runs from. When the store is one the graph commands would not open by default, the commands in step 5 name it with `--graph`. |
+| `--graph PATH` | The store for step 4. By default, `$COUNTERSIGN_GRAPH` if it is set (as the graph commands do), else `graph/countersign.rl` in the current folder, else the one in the checkout the code runs from. When the store is one the graph commands would not open by default, the commands in step 5 name it with `--graph`. Step 5 gives the commands for Relate's own command-line tool only for a store that step 4 could open. |
 
-Paragraphs are wrapped to the terminal's width (60 to 100 columns), and an IBAN is never split across lines. Queries, tables, the path and the commands are not wrapped; they are written to fit 80 columns. Text that comes from a graph (names, statuses, the store's path) is printed with its control characters shown as `?`, so a store given with `--graph` cannot send escape sequences to the terminal.
+Paragraphs are wrapped to the terminal's width (60 to 100 columns), and an IBAN is never split across lines. Queries, tables and the path are not wrapped; they are written to fit 80 columns. A command longer than that is folded onto shell continuation lines (` \`), so it can still be pasted; only a path too long for a line of its own (an absolute path, when the tour runs outside the checkout) goes past 80 columns. Text that comes from a graph (names, statuses, the store's path) is printed with its control characters shown as `?`, so a store given with `--graph` cannot send escape sequences to the terminal.
 
 The computing takes a few seconds at most: the whole command, Python start-up included, ran in 0.3 s on an idle machine here and in 2 to 3.4 s while other work was running. On a terminal, the pauses add about 10 seconds.
 
@@ -250,7 +250,7 @@ STEP 5 OF 5. Next: see it yourself
 - The scenarios are scripted, and we wrote both the attacks and the guard. The approver in step 3 is the benchmark's procedural approver, the same one the committed store was built with.
 - Step 3 shows one business's own history, which is one audit log, as the console's Connections panel does. Step 4 looks across every scenario in the benchmark store, which a real deployment would not have.
 - Step 4 needs a store with audit logs in it. One without (an empty graph, say) is not queried: the tour says so and prints the command that rebuilds it.
-- Step 4 needs the committed store. A `pip install` without the repository does not include it: the tour then says so, prints the command that builds it, and goes on to step 5.
+- Step 4 needs the committed store. A `pip install` without the repository does not include it: the tour then says so, prints the command that builds it, and goes on to step 5, which leaves out the commands for Relate's own tool.
 - The time printed in step 3 is measured on each run, so it varies.
 
 ## Tests
