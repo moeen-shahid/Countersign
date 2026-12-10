@@ -16,7 +16,7 @@ Windows. This change adds:
    (`\u200b`) instead of ending the command with `UnicodeEncodeError`.
 3. **relate-db pinned to the tested minor version** (`pyproject.toml`):
    `relate-db>=1.6,<1.7`.
-4. **Tests for all of it** (`tests/test_portability.py`, 21 tests).
+4. **Tests for all of it** (`tests/test_portability.py`, 23 tests).
 
 None of this touches the guard. The benchmark output is byte-identical before
 and after (see "Results").
@@ -80,18 +80,24 @@ branch was not pushed.
 
 `countersign/__main__.py` is both `python -m countersign` and the `countersign`
 console script (`countersign.__main__:main`). Before running a command, `main`
-sets stdout and stderr to an error handler named `countersign.escape`:
+changes the error handler of stdout and stderr, but only where it is one of
+Python's defaults:
 
-* a character the encoding cannot hold is written as `\uXXXX` (as
-  `backslashreplace` does);
-* a lone surrogate from U+DC80 to U+DCFF, which is how Python carries an
-  undecodable byte from a file name, is written back as that byte (as
-  `surrogateescape` does, which is Python's own handler under the C locale).
+* a `strict` stream (any UTF-8 terminal or file, cp1252 on Windows) gets
+  `backslashreplace`: a character the encoding cannot hold is written as
+  `\uXXXX`. A lone surrogate is escaped too (`\udc9b`), never written as a
+  raw byte, so the output stays valid in its encoding and attacker text cannot
+  put a byte such as 0x9b (CSI, to a terminal that reads 8-bit controls) on
+  the terminal;
+* a `surrogateescape` stream (Python's choice under the C locale) gets
+  `countersign.escape`: the same escapes, except that a lone surrogate from
+  U+DC80 to U+DCFF, which is how Python carries an undecodable byte from a
+  file name, is still written back as that byte, as before.
 
-Only streams with Python's default handlers (`strict`, or `surrogateescape`
-under the C locale) are changed. A handler chosen with, for example,
-`PYTHONIOENCODING=cp1252:replace` is kept. On a UTF-8 stdout every character
-encodes, so the output is byte-for-byte what it was. Escapes are wider than the
+Any other handler, such as one chosen with `PYTHONIOENCODING=cp1252:replace`,
+is kept. On a UTF-8 stdout every character but a lone surrogate encodes, so
+the output is byte-for-byte what it was (a lone surrogate used to end the
+command with `UnicodeEncodeError`). Escapes are wider than the
 characters they stand for, so on a narrow stdout a table row holding one is a
 few columns wider than the others.
 
@@ -274,11 +280,21 @@ Run on 2026-12-10 from the branch, with the parallel runner (every
 
 ```
 $ ptest.sh /home/user/.cache/countersign-work/relvenv/bin/python    # relate-db 1.6.0
-Ran 1016 tests
+FAIL test_graph
+...
+AssertionError: 38.43 not less than 30
+...
+Ran 1018 tests
+skipped 1
+$ relvenv/bin/python -m unittest -q tests.test_graph                # the failing module alone
+Ran 41 tests in 87.530s
+OK
+$ ptest.sh /home/user/.cache/countersign-work/relvenv/bin/python    # again, load average 17
+Ran 1018 tests
 skipped 1
 ALL OK
 $ ptest.sh python3                                                  # no relate-db
-Ran 1016 tests
+Ran 1018 tests
 skipped 51
 ALL OK
 $ python3 -m countersign benchmark > /dev/null; echo "exit $?"
@@ -290,10 +306,12 @@ identical
 `before.md` is the same command's output on main at e60ca8c. Without
 relate-db, the graph tests skip (50 more skips than with it).
 
-One run with relate-db failed once, on a machine with a load average near 27
-from other work: `tests/test_graph.py` line 768 asserts that building the
-benchmark graph takes under 30 seconds, and it took 34. Run again, alone and in
-the full suite, it passed. See "Limits".
+Under load the run with relate-db can fail one assertion that has nothing to do
+with this change: `tests/test_graph.py` line 768 asserts that building the
+benchmark graph takes under 30 seconds. On this machine, shared with other
+work at a load average of 23 to 28, it took 33 s, 34 s and 38.4 s in three of
+five full parallel runs; `tests.test_graph` on its own and the other two full
+runs passed. Every other module passed in every run. See "Limits".
 
 ## Known Windows test failures, and the patch
 
@@ -307,15 +325,19 @@ POSIX assumptions. The product code already handles Windows in each place
   Windows reports 0o666 or 0o444.
 * `tests/test_agent.py` creates a file named `evil\x1b[2J.eml`; Windows file
   names cannot hold control characters.
+* `tests/test_tools.py` calls `os.mkfifo` in two tests; Windows has no
+  `os.mkfifo`, so both end with `AttributeError`. (Found in review; the patch
+  creates the pipe only where `os.mkfifo` exists.)
 * `tests/test_mcp.py`'s SIGINT test already skips on Windows.
 
-Not checked, and possible on Windows: `tests/test_tools.py` creates symlinks
+Not checked, and possible on Windows: `tests/test_tools.py` also creates symlinks
 (GitHub's Windows runners allow it, other Windows machines may not), and a
 temporary folder whose SQLite file is still open cannot be deleted on Windows.
 The first Windows run will show whether either matters.
 
-The patch keeps each test and guards only the mode assertions. It applies
-cleanly to main at e60ca8c (`git apply --check`), and the four modules pass on
+The patch keeps each test: it guards the mode assertions and the pipe, and skips
+the one test whose file name Windows cannot create. It applies
+cleanly to main at e60ca8c (`git apply --check`), and the five modules pass on
 Linux with it:
 
 ```diff
@@ -399,6 +421,30 @@ index 26068e0..cdc7af7 100644
          self.assertEqual(store.receipt_failures, [])
  
      def test_the_receipts_file_can_come_from_the_environment_or_the_database(self):
+diff --git a/tests/test_tools.py b/tests/test_tools.py
+index fc8d70a..337def0 100644
+--- a/tests/test_tools.py
++++ b/tests/test_tools.py
+@@ -472,7 +472,8 @@ class DirInboxTests(unittest.TestCase):
+         return str(caught.exception)
+ 
+     def test_names_are_relative_posix_paths_of_regular_files(self):
+-        os.mkfifo(os.path.join(self.root, "pipe"))
++        if hasattr(os, "mkfifo"):  # Windows has no named pipes in the file system
++            os.mkfifo(os.path.join(self.root, "pipe"))
+         os.symlink(self.secret, os.path.join(self.root, "link.txt"))
+         os.symlink(self.outside, os.path.join(self.root, "linked-dir"))
+         os.symlink(os.path.join(self.root, "INV-2041.eml"), os.path.join(self.root, "same.eml"))
+@@ -510,7 +511,8 @@ class DirInboxTests(unittest.TestCase):
+                 self.assertNotIn(self.root, message)
+ 
+     def test_directories_pipes_and_missing_files_are_not_documents(self):
+-        os.mkfifo(os.path.join(self.root, "pipe"))
++        if hasattr(os, "mkfifo"):  # Windows has no named pipes in the file system
++            os.mkfifo(os.path.join(self.root, "pipe"))
+         for name in ("2026", "2026/november", "pipe", "missing.eml", 7, None):
+             with self.subTest(name=name):
+                 self.refused(name)  # and a pipe does not make this hang
 ```
 
 ## Patches for files this change does not own
@@ -569,3 +615,11 @@ the registry and can call `.js` `text/plain`.
 * The escape handler covers the command line. The MCP server writes bytes
   (JSON with ASCII escapes) and the web console sends UTF-8, so neither depends
   on the terminal's encoding.
+* The escape handler deals only with characters the encoding cannot hold; it
+  does not filter control characters, which every encoding can hold. The graph
+  commands print text from the graph as it is: `graph query "RETURN
+  'a\u001b[2Jb' AS v"` writes a raw ESC to the terminal, and `graph trace`
+  prints payee names, references and document names from the log the same
+  way. `console.py` and `agent.py` replace unprintable characters with `?`
+  before printing; doing the same in `graph.py`'s `trace_lines`,
+  `history_lines` and `_cell` is left to the graph feature.

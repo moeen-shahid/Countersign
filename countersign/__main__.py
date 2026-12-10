@@ -14,6 +14,13 @@ the encoding has no room for is written as its escape (`\\u200b`), so the
 reader still sees that something hidden is there. Where the encoding
 can hold every character (any UTF-8 terminal or file), the output is
 byte-for-byte what it was.
+
+Only a stream that was already passing undecodable bytes through (Python's
+"surrogateescape" under the C locale) writes such a byte back raw. A "strict"
+stream escapes it as text instead (`\\udc9b`): its output stays valid in its
+encoding, and a lone surrogate in attacker text (JSON can carry one) cannot
+put a raw byte such as 0x9b (CSI, to a terminal that reads 8-bit controls)
+into a UTF-8 terminal or file.
 """
 
 from __future__ import annotations
@@ -24,16 +31,20 @@ from typing import Sequence
 
 from . import cli
 
-# The error handler for characters the output encoding cannot hold. Python's
-# own choices are "strict" (raise) and, under the C or POSIX locale,
-# "surrogateescape", which handles only bytes that came in undecodable and
-# raises on everything else.
+# The error handlers for characters the output encoding cannot hold, by the
+# handler Python chose. Python's own choices are "strict" (raise) and, under
+# the C or POSIX locale, "surrogateescape", which handles only bytes that came
+# in undecodable and raises on everything else. A strict stream gets plain
+# "backslashreplace", which escapes lone surrogates too; a surrogateescape
+# stream keeps writing undecodable bytes back as they came.
 ERRORS = "countersign.escape"
-_REPLACEABLE = ("strict", "surrogateescape")
+_REPLACEMENT = {"strict": "backslashreplace", "surrogateescape": ERRORS}
 
 
 def _escape(exc: UnicodeError):
     """Write what the encoding cannot hold as an escape such as \\u200b.
+
+    The handler for streams that were "surrogateescape" (see safe_output).
 
     A lone surrogate from U+DC80 to U+DCFF stands for an undecodable byte (for
     example from a file name); it is written back as that byte, as
@@ -53,16 +64,19 @@ codecs.register_error(ERRORS, _escape)
 def safe_output(stream) -> None:
     """Make `stream` escape characters it cannot encode instead of raising.
 
-    Only a stream with one of Python's default handlers ("strict", or
-    "surrogateescape" under the C locale) is changed; any other handler, such
-    as one set with PYTHONIOENCODING=cp1252:replace, is kept. Streams without `reconfigure`,
-    such as io.StringIO under tests or None under pythonw, are left alone.
+    Only a stream with one of Python's default handlers is changed: "strict"
+    becomes "backslashreplace", and "surrogateescape" (the C locale) becomes
+    ERRORS, which still writes undecodable bytes back raw. Any other handler,
+    such as one set with PYTHONIOENCODING=cp1252:replace, is kept. Streams
+    without `reconfigure`, such as io.StringIO under tests or None under
+    pythonw, are left alone.
     """
     reconfigure = getattr(stream, "reconfigure", None)
-    if reconfigure is None or getattr(stream, "errors", None) not in _REPLACEABLE:
+    replacement = _REPLACEMENT.get(getattr(stream, "errors", None))
+    if reconfigure is None or replacement is None:
         return
     try:
-        reconfigure(errors=ERRORS)
+        reconfigure(errors=replacement)
     except (ValueError, OSError):  # closed or detached stream: nothing to fix
         pass
 

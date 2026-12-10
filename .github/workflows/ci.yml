@@ -29,9 +29,9 @@ jobs:
     timeout-minutes: 25
     # Windows runs, but does not fail the workflow yet: no Windows machine was
     # available to run the suite before this was written, and a few tests are
-    # known to assume POSIX (owner-only file modes, a control character in a
-    # file name). docs/ci-portability.md has the patch; once Windows is green,
-    # delete this line.
+    # known to assume POSIX (owner-only file modes, os.mkfifo, a control
+    # character in a file name). docs/ci-portability.md has the patch; once
+    # Windows is green, delete this line.
     continue-on-error: ${{ matrix.os == 'windows-latest' }}
     strategy:
       fail-fast: false

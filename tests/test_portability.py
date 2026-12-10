@@ -76,9 +76,27 @@ class OutputEncodingTest(unittest.TestCase):
     def test_cp1252_escapes_what_it_cannot_hold_and_keeps_the_rest(self):
         stream = wrapped("cp1252")
         entry.safe_output(stream)
-        self.assertEqual(stream.errors, entry.ERRORS)
+        self.assertEqual(stream.errors, "backslashreplace")
         self.assertEqual(written(stream, "Nimbus Hosting\u200b Ltd, caf\u00e9"),
                          b"Nimbus Hosting\\u200b Ltd, caf\xe9")
+
+    def test_a_strict_stream_never_writes_a_raw_byte_for_a_lone_surrogate(self):
+        # JSON can carry "\udc9b" in attacker text. On a strict UTF-8 stdout it
+        # must come out as the text \udc9b, not as the byte 0x9b (8-bit CSI),
+        # and the output must stay valid UTF-8.
+        for encoding in ("utf-8", "cp1252", "ascii"):
+            with self.subTest(encoding=encoding):
+                stream = wrapped(encoding)
+                entry.safe_output(stream)
+                out = written(stream, "payee \udc9b\ud800 end")
+                self.assertEqual(out, b"payee \\udc9b\\ud800 end")
+                self.assertNotIn(b"\x9b", out)
+                out.decode("utf-8")
+
+    def test_a_c_locale_stream_gets_the_surrogate_passing_handler(self):
+        stream = wrapped("ascii", "surrogateescape")
+        entry.safe_output(stream)
+        self.assertEqual(stream.errors, entry.ERRORS)
 
     def test_c_locale_stream_escapes_text_and_keeps_undecodable_bytes(self):
         # Under LC_ALL=C (UTF-8 mode off) Python opens stdout as ASCII with
