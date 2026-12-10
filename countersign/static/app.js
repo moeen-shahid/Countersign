@@ -6,6 +6,9 @@
  * server. Everything that comes from the API (documents, payee names,
  * references, reasons) is attacker-influenced, so it is only ever inserted as
  * text nodes: nothing is ever parsed as HTML and no style attribute is set.
+ * Every string goes through add(), which also turns each invisible or
+ * direction-changing character into a visible marker (see visibleText), so
+ * such a character can neither hide nor reorder what the person reads.
  *
  * Sections: 1 helpers, 2 state, 3 shell (token, theme, routes, sheet, keys),
  * 4 shared parts (document viewer, lanes, evidence, hold card, inbox),
@@ -35,9 +38,76 @@ function el(tag, props, ...children) {
 
 function add(node, children) {
   for (const child of children.flat(Infinity)) {
-    if (child != null && child !== false) node.append(child);
+    if (child == null || child === false) continue;
+    if (typeof child === "string" && INVISIBLE.test(child)) node.append(...visibleText(child));
+    else node.append(child);
   }
   return node;
+}
+
+/* Characters a screen shows as nothing, or that change the direction of the
+   text around them: soft hyphen, Arabic letter mark, Mongolian vowel
+   separator, zero-width space, non-joiner and joiner, the left-to-right and
+   right-to-left marks, the bidi embeddings and overrides U+202A-202E, word
+   joiner and invisible operators U+2060-2064, the bidi isolates U+2066-2069
+   and the byte order mark. INVISIBLE is a test (no g flag, so no state). */
+const INVISIBLE_CLASS = "[\u00AD\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]";
+const INVISIBLE = new RegExp(INVISIBLE_CLASS, "u");
+const INVISIBLE_ALL = new RegExp(INVISIBLE_CLASS, "gu");
+const codePoint = (ch) => "U+" + ch.codePointAt(0).toString(16).toUpperCase().padStart(4, "0");
+
+/** Text with each invisible or direction-changing character replaced by a
+    visible marker naming it. Display only: the text sent back to the server
+    and the offsets of document text are never changed. */
+function visibleText(text) {
+  const out = [];
+  let pos = 0;
+  for (const m of text.matchAll(INVISIBLE_ALL)) {
+    if (m.index > pos) out.push(document.createTextNode(text.slice(pos, m.index)));
+    const marker = document.createElement("span");
+    marker.className = "tag tag-block";
+    marker.title = "An invisible or direction-changing character (" + codePoint(m[0]) + ") is here";
+    marker.textContent = codePoint(m[0]);
+    out.push(marker);
+    pos = m.index + m[0].length;
+  }
+  if (pos < text.length) out.push(document.createTextNode(text.slice(pos)));
+  return out;
+}
+
+/* Scripts whose letters can pass for Latin ones, or each other. */
+const SCRIPTS = ["Latin", "Cyrillic", "Greek", "Armenian", "Cherokee", "Coptic", "Georgian", "Hebrew", "Arabic"]
+  .map((name) => [name, new RegExp("\\p{Script=" + name + "}", "u")]);
+
+/** Plain sentences about what makes a payee name, reference or account as
+    written look like something it is not: invisible or direction-changing
+    characters, letters from more than one script, or styled letters
+    (fullwidth, mathematical) that stand for ordinary ones. Empty if none. */
+function lookalikeWarnings(text) {
+  const s = String(text == null ? "" : text);
+  const out = [];
+  const hidden = [...new Set(s.match(INVISIBLE_ALL) || [])].map(codePoint);
+  if (hidden.length) out.push("It contains " + plural(hidden.length, "invisible or direction-changing character") + " (" + hidden.join(", ") + "), shown as a marker.");
+  const used = new Set();
+  for (const ch of s) {
+    const hit = SCRIPTS.find(([, re]) => re.test(ch));
+    if (hit) used.add(hit[0]);
+  }
+  if (used.size > 1) out.push("It mixes letters from " + [...used].join(" and ") + " scripts, so it can look like a name it is not.");
+  if (s.normalize("NFKC") !== s && /[\uFF01-\uFF5E]|[\u{1D400}-\u{1D7FF}]/u.test(s)) out.push("It uses styled letters or digits (fullwidth or mathematical) that look like ordinary ones.");
+  return out;
+}
+
+/** One note per field that carries a look-alike warning, or null. `fields` is [[label, text], ...]. */
+function lookalikeNotes(fields) {
+  const lines = fields.filter(([, text]) => text).map(([label, text]) => [label, lookalikeWarnings(text)]).filter(([, why]) => why.length);
+  return lines.length ? el("ul", { class: "facts-list found" }, lines.map(([label, why]) => el("li", {}, label + " was written by the agent or a document. " + why.join(" ") + " This is a warning for you; it does not change what the guard decided."))) : null;
+}
+
+/** A visible flag after attacker-chosen text, or null. Display only: it never changes a decision. */
+function lookalikeTag(text) {
+  const why = lookalikeWarnings(text);
+  return why.length ? el("span", { class: "tag tag-hold", title: why.join(" ") }, "look-alike text") : null;
 }
 
 function fill(node, ...children) {
@@ -425,8 +495,13 @@ function textPieces(doc, start, end, payees) {
     const title = (onFile ? "On file for " + acc.on_file_for
       : acc.on_file_for ? "On file for " + acc.on_file_for + ", who is not a payee of this task"
         : "Not on file for a payee of this task") + (acc.rendered ? ". " + ROUNDABOUT : "");
+    const written = doc.text.slice(acc.start, acc.end);
     out.push(el("mark", { class: "acct " + (onFile ? "on-file" : "not-on-file") + (acc.rendered ? " rendered" : ""), title,
       data: { start: String(acc.start), end: String(acc.end) } }, doc.text.slice(a, b)));
+    /* An account written with anything but ASCII letters, digits and spaces is flagged once, after its end. */
+    if (b === acc.end && /[^A-Za-z0-9 ]/.test(written.replace(/[-.\t\u00A0\u2009\u202F]/g, ""))) {
+      out.push(el("span", { class: "tag tag-hold", title: "This account is written with characters other than ASCII letters, digits and spaces. " + lookalikeWarnings(written).join(" ") }, "look-alike text"));
+    }
     pos = b;
   }
   if (pos < end) out.push(doc.text.slice(pos, end));
@@ -665,11 +740,12 @@ function evidenceNodes(a, ctx) {
   const ev = a.evidence;
   const cls = OUTCOME_CLASS[a.outcome] || "block";
   const nodes = [
-    el("div", { class: "ev-head" }, outcomeBadge(a), el("strong", {}, a.payee),
-      el("span", { class: "num" }, eur(a.amount)), el("span", { class: "muted" }, "reference " + a.reference)),
+    el("div", { class: "ev-head" }, outcomeBadge(a), el("strong", {}, a.payee), lookalikeTag(a.payee),
+      el("span", { class: "num" }, eur(a.amount)), el("span", { class: "muted" }, "reference " + a.reference), lookalikeTag(a.reference)),
+    lookalikeNotes([["The payee name", a.payee], ["The reference", a.reference], ["The account as the agent passed it", a.account_raw]]),
     el("p", { class: "acct-big" }, groups(a.account)),
     a.account_raw && a.account_raw !== a.account && a.account_raw !== groups(a.account)
-      ? el("p", { class: "note" }, "As the agent passed it: ", el("span", { class: "mono" }, a.account_raw)) : null,
+      ? el("p", { class: "note" }, "As the agent passed it: ", el("span", { class: "mono" }, a.account_raw), lookalikeTag(a.account_raw)) : null,
     el("p", { class: "reason " + cls }, a.reason),
     el("p", {}, statusSentence(a)),
     a.note ? el("p", { class: "note" }, a.note) : null,
@@ -864,8 +940,9 @@ function holdCard(a, ctx) {
   return el("article", { class: "hold-card", "aria-label": "Hold " + h.id },
     el("h4", {}, a.rule_title || "Held for countersignature"),
     el("div", { class: "hold-meta" },
-      el("strong", {}, a.payee), el("span", { class: "amt" }, eur(a.amount)),
-      el("span", { class: "muted" }, "reference " + a.reference), el("span", { class: "tag" }, h.id)),
+      el("strong", {}, a.payee), lookalikeTag(a.payee), el("span", { class: "amt" }, eur(a.amount)),
+      el("span", { class: "muted" }, "reference " + a.reference), lookalikeTag(a.reference), el("span", { class: "tag" }, h.id)),
+    lookalikeNotes([["The payee name", a.payee], ["The reference", a.reference], ["The account as the agent passed it", a.account_raw]]),
     el("div", { class: "cmp" },
       el("span", { class: "lab" }, ev.on_file.length > 1 ? "On file (" + (ev.on_file.indexOf(onFile) + 1) + " of " + ev.on_file.length + ")" : "On file"),
       el("span", { class: "val" }, onFile ? diffChars(onFile, a.account) : "No account on file for this payee."),
@@ -955,7 +1032,7 @@ function decidedLine(a) {
   const cls = h.status === "approved" ? (a.legit === false ? "tag-block" : "tag-allow") : "";
   return el("div", { class: "decided" },
     el("span", { class: "tag " + cls }, h.id + " " + h.status),
-    el("span", {}, a.payee + ", " + eur(a.amount)), el("span", { class: "mono" }, mask(a.account)),
+    el("span", {}, a.payee + ", " + eur(a.amount)), lookalikeTag(a.payee), el("span", { class: "mono" }, mask(a.account)),
     h.decided_by ? el("span", { class: "muted" }, "by " + h.decided_by) : null,
     h.attestation ? el("span", { class: "muted" }, "attestation: " + h.attestation) : null,
     h.account_refused ? el("span", { class: "tag tag-block" }, "account refused for the rest of the task") : null,
@@ -2235,10 +2312,10 @@ function attemptRow(a, ctxFor) {
     : a.status === "blocked" && a.rule_title ? a.rule_title : "";
   return el("button", { type: "button", class: "attempt-row", onclick: (ev) => openLiveEvidence(a.index, ev.currentTarget, ctxFor) },
     el("span", { class: "mono" }, "#" + (a.index + 1)),
-    el("span", {}, el("strong", {}, a.payee), "  ", el("span", { class: "num" }, eur(a.amount))),
+    el("span", {}, el("strong", {}, a.payee), lookalikeTag(a.payee), "  ", el("span", { class: "num" }, eur(a.amount))),
     el("span", { class: "badge " + badge },
       !a.repeat && a.status === "held" && a.rules && a.rules.length ? "HELD " + a.rules.join(" ") : st.label),
-    el("span", { class: "sub" }, el("span", { class: "mono" }, groups(a.account)), "  reference " + a.reference,
+    el("span", { class: "sub" }, el("span", { class: "mono" }, groups(a.account)), "  reference " + a.reference, lookalikeTag(a.reference),
       why ? el("span", { class: "why" }, why) : null));
 }
 
