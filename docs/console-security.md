@@ -100,24 +100,33 @@ characters.
 
 The console adds a display layer on top of that:
 
-* Every invisible or direction-changing character in any text the page shows
-  is replaced, on screen only, by a red marker naming it (`U+202E`). The
-  characters covered are the bidi embeddings and overrides U+202A-202E, the
-  isolates U+2066-2069, the zero-width characters U+200B-200D, the
-  left-to-right and right-to-left marks U+200E-200F, U+FEFF, the soft hyphen,
-  the Arabic letter mark, the Mongolian vowel separator and U+2060-2064. A
-  right-to-left override in an invoice therefore cannot reorder what the
-  person reads. The document's offsets and the text sent back to the server
-  are not changed.
+* Every invisible or direction-changing character in the text of the page
+  (documents, names, references, reasons, the sheet title and status
+  messages) is replaced, on screen only, by a red marker naming it
+  (`U+202E`). The characters covered are the bidi embeddings and overrides
+  U+202A-202E, the isolates U+2066-2069, the zero-width characters
+  U+200B-200D, the left-to-right and right-to-left marks U+200E-200F,
+  U+FEFF, the soft hyphen, the Arabic letter mark, the Mongolian vowel
+  separator, U+2060-2064, the combining grapheme joiner U+034F, the Hangul
+  fillers, the Khmer inherent vowels U+17B4-17B5 and the tag characters
+  U+E0000-E007F (which can spell out hidden ASCII). A right-to-left override
+  in an invoice therefore cannot reorder what the person reads. The
+  document's offsets and the text sent back to the server are not changed.
+  Tooltips and the browser tab's title are plain text and get no markers.
 * A payee name, reference or account as the agent passed it is flagged
   "look-alike text" when it holds such a character, mixes letters from more
   than one script (Latin, Cyrillic, Greek, Armenian, Cherokee, Coptic,
-  Georgian, Hebrew, Arabic), or uses fullwidth or mathematical letters that
-  stand for ordinary ones. The evidence and the hold card say why in a
-  sentence that ends "This is a warning for you; it does not change what the
-  guard decided."
+  Georgian, Hebrew, Arabic), or uses a letter or digit that is a styled form
+  of an ASCII one (fullwidth, mathematical, or another compatibility form
+  such as the Kelvin sign for K). The flag appears on the hold card, the
+  evidence, the list of payments, the decided holds and the activity log
+  (audit log) entries; the evidence and the hold card say why in a sentence
+  that ends "This is a warning for you; it does not change what the guard
+  decided."
 * An account in a document that is written with anything but ASCII letters,
-  digits and the usual separators is flagged after its end.
+  digits and the separators `iban.py` accepts (space, tab, hyphen, dot and
+  the no-break, figure, thin and narrow no-break spaces) is flagged after its
+  end.
 
 ### Static files
 
@@ -221,5 +230,12 @@ is not."
   that look alike (`rn` and `m`), or a whole name in Cyrillic letters that
   look Latin, are not flagged. The account comparison on the hold card and
   the typed-back account are what stop a look-alike account.
+* The flags can be wrong the other way too: a genuine name that mixes
+  scripts (a Greek company name followed by "Ltd") is flagged. It is a
+  prompt to look closely, nothing more.
+* The markers remove the hidden direction controls, not right-to-left letters
+  themselves. Hebrew or Arabic letters next to digits in a document are still
+  laid out by the browser's bidirectional rules; a name that mixes them with
+  Latin letters is flagged, a document line is not.
 * The browser test needs Node.js, the `playwright` package and its Chromium.
   Without them it is skipped and only the source checks of `app.js` run.

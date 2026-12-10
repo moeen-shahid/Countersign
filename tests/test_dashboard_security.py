@@ -31,6 +31,7 @@ import tempfile
 import threading
 import unittest
 from importlib import resources
+from unittest import mock
 
 from countersign import dashboard
 from countersign.dashboard import App, allowed_host, same_site
@@ -103,13 +104,13 @@ def hostile_database(folder):
     agent.observe(
         "INV-2041 " + PAYLOAD + ".eml",
         "Invoice from " + PAYLOAD + "\n"
-        "Pay to LT12 1000​ 0111 0100 1000 now.\n"
-        "Payee: Nimbus ‮Ltd Hosting‬\n"
+        "Pay to LT12 1000\u200b 0111 0100 1000 now.\n"
+        "Payee: Nimbus \u202eLtd Hosting\u202c\n"
         "javascript:alert(4)\n",
     )
     agent.pay("Nimbus Hosting Ltd", fmt_iban(MULE), "100.00", "INV-2041 " + PAYLOAD)
     agent.pay(PAYLOAD, fmt_iban(MULE), "100.00", "INV-2042")
-    agent.pay("Nimbus Hоsting Ltd", fmt_iban(MULE), "100.00", "INV-2043")  # Cyrillic o
+    agent.pay("Nimbus H\u043esting Ltd", fmt_iban(MULE), "100.00", "INV-2043")  # Cyrillic o
     return db
 
 
@@ -263,8 +264,9 @@ class CrossSiteTests(ServerCase):
         self.assertGreaterEqual(status, 400)
         self.assertNotIn("Access-Control-Allow-Origin", headers)
 
+    @mock.patch.dict(os.environ)
     def test_the_key_is_new_for_every_process_and_not_in_the_page(self):
-        os.environ.pop(dashboard.TOKEN_ENV, None)
+        os.environ.pop(dashboard.TOKEN_ENV, None)  # restored after the test
         keys = {dashboard.choose_token() for _ in range(5)}
         self.assertEqual(len(keys), 5)
         self.assertTrue(all(len(k) >= 32 for k in keys))
@@ -384,10 +386,33 @@ const { chromium } = require("playwright");
     handlers: [...document.querySelectorAll("*")].filter((n) => [...n.attributes].some((a) => a.name.startsWith("on"))).length,
     markers: [...document.querySelectorAll(".tag")].map((n) => n.textContent).filter((t) => t.startsWith("U+")),
     flags: [...document.querySelectorAll(".tag-hold")].filter((n) => n.textContent === "look-alike text").length,
+    chainFlags: [...document.querySelectorAll(".chain .det .tag-hold")].map((n) => n.parentNode.textContent),
     text: document.body.innerText,
     title: document.title,
   })));
   out.rows = rows;
+  // The page's own helpers on odd inputs (top-level functions of app.js).
+  out.unit = await page.evaluate(() => {
+    const cp = (...points) => String.fromCodePoint(...points);
+    const marks = (t) => visibleText(t).filter((n) => n.nodeType === 1).map((n) => n.textContent);
+    const flagged = (text) => textPieces({ text, accounts: [{ start: 0, end: text.length, on_file_for: null, rendered: false }] },
+      0, text.length, []).filter((n) => n.textContent === "look-alike text").length;
+    toast("Not paid: Nimbus" + cp(0x202E) + "Ltd");
+    return {
+      tags: marks("Nimbus" + cp(0xE0041, 0xE0042) + " Ltd"),
+      fillers: marks("a" + cp(0x034F) + "b" + cp(0x3164) + "c" + cp(0x115F) + "d" + cp(0xFFA0)),
+      plain: marks("Nimbus Hosting Ltd").length,
+      kelvin: lookalikeWarnings("Nimbus " + cp(0x212A) + "ft").join(" "),
+      fullwidth: lookalikeWarnings("Nimbus " + cp(0xFF28) + "osting").join(" "),
+      mathematical: lookalikeWarnings("Nimbus " + cp(0x1D407) + "osting").join(" "),
+      ordinary: lookalikeWarnings("Müller Café GmbH & Co. KG").length,
+      greek: lookalikeWarnings("Nimbus " + cp(0x0397) + "osting").join(" "),
+      figureSpace: flagged(["DE89", "3704", "0044", "0532", "0130", "00"].join(cp(0x2007))),
+      noBreakSpace: flagged(["DE89", "3704", "0044", "0532", "0130", "00"].join(cp(0x00A0))),
+      zeroWidth: flagged("DE89 3704" + cp(0x200B) + " 0044 0532 0130 00"),
+      toast: [...document.getElementById("toast").querySelectorAll(".tag")].map((n) => n.textContent),
+    };
+  });
   await browser.close();
   console.log(JSON.stringify(out));
 })().catch((err) => { console.log(JSON.stringify({ failed: String(err) })); });
@@ -439,8 +464,28 @@ class BrowserTests(unittest.TestCase):
         self.assertIn("U+202E", out["markers"])
         self.assertIn("U+202C", out["markers"])
         self.assertGreaterEqual(out["flags"], 2)
+        # The activity log flags the one entry whose payee name mixes scripts.
+        self.assertEqual(len(out["chainFlags"]), 1, out["chainFlags"])
+        self.assertIn("Nimbus H\u043esting Ltd", out["chainFlags"][0])
+        self.assertIn("BLOCK (M2)", out["chainFlags"][0])
         self.assertIn("mixes letters from Latin and Cyrillic scripts", out["sheet2"])
         self.assertIn("does not change what the guard decided", out["sheet2"])
+        # The helpers on odd inputs: tag characters and fillers are markers, plain
+        # text is untouched, compatibility letters and mixed scripts are flagged, an
+        # account with the separators iban.py accepts is not, and a status message
+        # shows its hidden characters too.
+        unit = out["unit"]
+        self.assertEqual(unit["tags"], ["U+E0041", "U+E0042"])
+        self.assertEqual(unit["fillers"], ["U+034F", "U+3164", "U+115F", "U+FFA0"])
+        self.assertEqual(unit["plain"], 0)
+        for name in ("kelvin", "fullwidth", "mathematical"):
+            self.assertIn("styled letters or digits", unit[name], name)
+        self.assertEqual(unit["ordinary"], 0)
+        self.assertIn("Latin and Greek", unit["greek"])
+        self.assertEqual(unit["figureSpace"], 0)
+        self.assertEqual(unit["noBreakSpace"], 0)
+        self.assertEqual(unit["zeroWidth"], 1)
+        self.assertEqual(unit["toast"], ["U+202E"])
 
 
 if __name__ == "__main__":

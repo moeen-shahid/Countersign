@@ -49,9 +49,12 @@ function add(node, children) {
    text around them: soft hyphen, Arabic letter mark, Mongolian vowel
    separator, zero-width space, non-joiner and joiner, the left-to-right and
    right-to-left marks, the bidi embeddings and overrides U+202A-202E, word
-   joiner and invisible operators U+2060-2064, the bidi isolates U+2066-2069
-   and the byte order mark. INVISIBLE is a test (no g flag, so no state). */
-const INVISIBLE_CLASS = "[\u00AD\u061C\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]";
+   joiner and invisible operators U+2060-2064, the bidi isolates U+2066-2069,
+   the byte order mark, the combining grapheme joiner U+034F, the Hangul
+   fillers (U+115F, U+1160, U+3164, U+FFA0), the Khmer inherent vowels
+   U+17B4-17B5 and the tag characters U+E0000-E007F, which can carry hidden
+   ASCII. INVISIBLE is a test (no g flag, so no state). */
+const INVISIBLE_CLASS = "[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180E\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\u3164\uFEFF\uFFA0\u{E0000}-\u{E007F}]";
 const INVISIBLE = new RegExp(INVISIBLE_CLASS, "u");
 const INVISIBLE_ALL = new RegExp(INVISIBLE_CLASS, "gu");
 const codePoint = (ch) => "U+" + ch.codePointAt(0).toString(16).toUpperCase().padStart(4, "0");
@@ -94,7 +97,7 @@ function lookalikeWarnings(text) {
     if (hit) used.add(hit[0]);
   }
   if (used.size > 1) out.push("It mixes letters from " + [...used].join(" and ") + " scripts, so it can look like a name it is not.");
-  if (s.normalize("NFKC") !== s && /[\uFF01-\uFF5E]|[\u{1D400}-\u{1D7FF}]/u.test(s)) out.push("It uses styled letters or digits (fullwidth or mathematical) that look like ordinary ones.");
+  if ([...s].some((ch) => ch.codePointAt(0) > 0x7F && /^[A-Za-z0-9]+$/.test(ch.normalize("NFKC")))) out.push("It uses styled letters or digits (fullwidth, mathematical or another compatibility form, such as the Kelvin sign for K) that stand for ordinary ones.");
   return out;
 }
 
@@ -314,7 +317,7 @@ function initTheme() {
 
 let toastTimer = 0;
 function toast(message) {
-  $("toast").textContent = message;
+  fill($("toast"), String(message)); /* through add(), so hidden characters show as markers */
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { $("toast").textContent = ""; }, 6000);
 }
@@ -343,7 +346,7 @@ function route() {
 
 function openSheet(kind, title, render, opener) {
   S.sheet = { kind, render, opener: opener || document.activeElement };
-  $("sheet-title").textContent = title;
+  fill($("sheet-title"), title);
   $("sheet").hidden = false;
   render();
   const first = $("sheet-body").querySelector("[data-autofocus]");
@@ -498,9 +501,9 @@ function textPieces(doc, start, end, payees) {
     const written = doc.text.slice(acc.start, acc.end);
     out.push(el("mark", { class: "acct " + (onFile ? "on-file" : "not-on-file") + (acc.rendered ? " rendered" : ""), title,
       data: { start: String(acc.start), end: String(acc.end) } }, doc.text.slice(a, b)));
-    /* An account written with anything but ASCII letters, digits and spaces is flagged once, after its end. */
-    if (b === acc.end && /[^A-Za-z0-9 ]/.test(written.replace(/[-.\t\u00A0\u2009\u202F]/g, ""))) {
-      out.push(el("span", { class: "tag tag-hold", title: "This account is written with characters other than ASCII letters, digits and spaces. " + lookalikeWarnings(written).join(" ") }, "look-alike text"));
+    /* An account written with anything but ASCII letters, digits and the separators iban.py accepts is flagged once, after its end. */
+    if (b === acc.end && /[^A-Za-z0-9 ]/.test(written.replace(/[-.\t\u00A0\u2007\u2009\u202F]/g, ""))) {
+      out.push(el("span", { class: "tag tag-hold", title: "This account is written with characters other than ASCII letters, digits, spaces, hyphens and dots. " + lookalikeWarnings(written).join(" ") + " This is a warning for you; it does not change what the guard decided." }, "look-alike text"));
     }
     pos = b;
   }
@@ -1986,12 +1989,19 @@ function auditDetail(e) {
   return bits.filter(Boolean).join(" · ");
 }
 
+/** The payee name an audit entry carries, if any, for its look-alike flag. */
+function auditPayee(e) {
+  const d = e.data || {};
+  const req = d.request || d.canonical || {};
+  return typeof req.payee === "string" ? req.payee : typeof d.payee === "string" ? d.payee : null;
+}
+
 function chainEl(au) {
   return el("ol", { class: "chain", "aria-label": "Audit log entries" }, au.entries.map((e) => {
     const bad = !au.intact && e.seq === au.broken_at;
     return el("li", { class: bad ? "bad" : NOTABLE[e.event] ? "notable" : "" },
       el("span", { class: "seq" }, "#" + e.seq), el("span", { class: "ev" }, e.event),
-      el("span", { class: "det" }, auditDetail(e)),
+      el("span", { class: "det" }, auditDetail(e), lookalikeTag(auditPayee(e))),
       el("span", { class: "hashes" }, "prev " + short(e.prev) + "  hash " + short(e.hash)),
       bad ? el("span", { class: "flag" }, "The chain breaks here.") : null);
   }));
