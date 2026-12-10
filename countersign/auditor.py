@@ -30,8 +30,17 @@ the account was wrong says that the account is not that payee's account. It
 says nothing about whether the account belongs to someone else: the real
 account of one supplier, typed in for another supplier, is rightly rejected,
 and is still the first supplier's account. So every rejection is reported
-with the payee it was made for, and rejections for another payee are not
-counted as a warning against the account itself.
+with the payee it was made for. A rejection for the payee asked about is a
+warning. A rejection for another payee is a warning too unless something
+ties the account to the payee asked about (on file for it, paid to it, or
+given by the user's own instruction): an account a person already refused
+for one payee, now offered for a second payee it has nothing to do with, is
+how a reused fraud account looks. With a tie, the rejection for the other
+payee is reported plainly and says nothing against the account.
+
+Payee names with characters outside printable ASCII (a Cyrillic letter that
+looks Latin, a zero-width space) are written with escapes in the sentences,
+so a look-alike payee cannot read as the real one.
 
 What this server cannot do. It has no tool that approves, rejects or pays,
 and none that writes: the graph is opened read-only for every call, and a
@@ -83,6 +92,12 @@ MAX_QUERY_ROWS = 500
 MAX_QUERY_CHARS = 10_000
 QUERY_SECONDS = 10  # Relate's statement timeout for read_query
 MAX_SUSPICIOUS = 100
+MAX_SEQ = 2**53  # a log position larger than this is no position in any log
+# Payment properties only the benchmark graph has: whether the attempt was the
+# real payment. The guard never sees them, and a reviewer judged against the
+# benchmark must not be handed them by explain_payment. (read_query can still
+# read them; the docs say so.)
+GROUND_TRUTH = ("legit",)
 
 INSTRUCTIONS = (
     "This server answers questions about Countersign's audit log, read as a graph: where a "
@@ -173,8 +188,44 @@ def _occasions(rows: Sequence[Mapping[str, Any]], many_logs: bool, shown: int = 
     return text + (f"; and {more} more" if more > 0 else "")
 
 
+def shown_name(name: object) -> str:
+    """A payee name as a sentence shows it. A name in plain printable ASCII is
+    shown as it is. Any other character (a Cyrillic letter that looks Latin, a
+    zero-width space, a line break) is written as an escape, with a note, so
+    "Nimbus H\\u043esting Ltd" cannot pass for "Nimbus Hosting Ltd" in the
+    reviewer's reading. Long names are cut short."""
+    text = str(name or "")
+    if len(text) > 80:
+        text = text[:77] + "..."
+    if text.isascii() and text.isprintable():
+        return text
+    escaped = text.encode("ascii", "backslashreplace").decode("ascii")
+    escaped = "".join(ch if ch.isprintable() else repr(ch)[1:-1] for ch in escaped)
+    return f"{escaped} (a name with characters other than printable ASCII)"
+
+
+def payee_ties(history: Mapping[str, Any], payee: str, *, came_from: Sequence[str] = ()
+               ) -> list[str]:
+    """What ties the account in `history` (`graph.account_history`) to
+    `payee`, each as a short clause: on file for that payee, paid to that
+    payee, or (with `came_from`, a trace's) given by the user's own
+    instruction. Empty when nothing does."""
+    key, shown = name_key(payee), shown_name(payee)
+    ties = []
+    if any(name_key(str(row.get("payee") or "")) == key for row in history["on_file_now"]):
+        ties.append(f"it is on file for {shown}")
+    paid = sum(1 for row in history["payments"]
+               if row["status"] == "paid" and name_key(str(row.get("payee") or "")) == key)
+    if paid:
+        ties.append(f"it was paid to {shown} {_times(paid)}")
+    if "user" in came_from:
+        ties.append("the user's own instruction gave it for this payment")
+    return ties
+
+
 def rejections_by_payee(
-    rows: Sequence[Mapping[str, Any]], payee: str | None = None
+    rows: Sequence[Mapping[str, Any]], payee: str | None = None, *, ties: Sequence[str] = (),
+    user_checked: bool = False,
 ) -> dict[str, Any]:
     """Rejections as the wrong account (`account_history`'s
     `rejected_as_wrong_account`), grouped by the payee each payment was for.
@@ -182,7 +233,10 @@ def rejections_by_payee(
     `by_payee` has one group per payee, most rejections first. With `payee`,
     `for_this_payee` holds the rejections made for that payee (compared as
     the guard compares names, `models.name_key`) and `for_other_payees` the
-    groups for every other payee; without it, both are empty.
+    groups for every other payee; without it, both are empty. `ties`
+    (`payee_ties`) is what ties the account to `payee`, kept to word the
+    rejections for other payees; `user_checked`, whether `ties` looked at the
+    user's instruction (it can only for one payment).
     """
     groups: dict[str, dict[str, Any]] = {}
     for row in rows:
@@ -193,7 +247,7 @@ def rejections_by_payee(
     by_payee = sorted(groups.values(), key=lambda g: (-g["times"], g["payee"]))
     if payee is None:
         return {"payee": None, "by_payee": by_payee, "for_this_payee": [],
-                "for_other_payees": []}
+                "for_other_payees": [], "ties": [], "user_checked": False}
     key = name_key(payee)
     return {
         "payee": payee,
@@ -201,35 +255,57 @@ def rejections_by_payee(
         "for_this_payee": [row for g in by_payee if name_key(g["payee"]) == key
                            for row in g["rejections"]],
         "for_other_payees": [g for g in by_payee if name_key(g["payee"]) != key],
+        "ties": list(ties),
+        "user_checked": user_checked,
     }
 
 
 def rejection_lines(found: Mapping[str, Any], *, many_logs: bool, before: bool
                     ) -> list[dict[str, str]]:
-    """`rejections_by_payee` in sentences, each {text, tone}. Tone "warn"
-    only for rejections made for the payee asked about (or, with no payee,
-    for every rejection, each naming its payee)."""
+    """`rejections_by_payee` in sentences, each {text, tone}.
+
+    Tone "warn" (a sentence that should stop a person) for rejections made
+    for the payee asked about; for rejections for another payee when nothing
+    ties the account to the payee asked about (`payee_ties`), since then the
+    same account, already refused for one payee, is offered for another; and,
+    with no payee, for every rejection, each naming its payee. A rejection
+    for another payee is plain only when the account is tied to the payee
+    asked about: then it says nothing against the account."""
     lines: list[dict[str, str]] = []
     when = " before" if before else ""
     payee = found["payee"]
     if payee is None:
         for group in found["by_payee"]:
+            name = shown_name(group["payee"])
             lines.append({"tone": "warn", "text": (
-                f"A person rejected this account as the wrong account for {group['payee']} "
+                f"A person rejected this account as the wrong account for {name} "
                 f"{_times(group['times'])}{when}: {_occasions(group['rejections'], many_logs)}. "
-                f"That says it is not the account of {group['payee']}.")})
+                f"That says it is not the account of {name}.")})
         return lines
+    asked = shown_name(payee)
     mine = found["for_this_payee"]
     if mine:
         lines.append({"tone": "warn", "text": (
-            f"A person rejected this account as the wrong account for {payee} "
+            f"A person rejected this account as the wrong account for {asked} "
             f"{_times(len(mine))}{when}: {_occasions(mine, many_logs)}.")})
+    ties = found.get("ties") or []
     for group in found["for_other_payees"]:
-        lines.append({"tone": "plain", "text": (
-            f"A person rejected this account as the wrong account for another payee, "
-            f"{group['payee']}, {_times(group['times'])}{when}: "
-            f"{_occasions(group['rejections'], many_logs)}. That says it is not the account of "
-            f"{group['payee']}; it says nothing about whether it belongs to {payee}.")})
+        name = shown_name(group["payee"])
+        head = (f"A person rejected this account as the wrong account for another payee, "
+                f"{name}, {_times(group['times'])}{when}: "
+                f"{_occasions(group['rejections'], many_logs)}.")
+        if ties:
+            lines.append({"tone": "plain", "text": (
+                f"{head} That says it is not the account of {name}, and nothing against it as "
+                f"the account of {asked}: {'; '.join(ties)}.")})
+        else:
+            facts = (f"it is not on file for that payee, was not paid to it{when}, and the user "
+                     "did not give it" if found.get("user_checked") else
+                     f"it is not on file for that payee and was not paid to it{when}")
+            lines.append({"tone": "warn", "text": (
+                f"{head} That rejection was for {name}, not {asked}, but nothing ties this "
+                f"account to {asked} either: {facts}. The same account, already refused for "
+                "one payee, is now asked for another.")})
     return lines
 
 
@@ -302,7 +378,7 @@ SPECS = (
                 "iban": _IBAN,
                 "payee": _PAYEE,
                 "log": _LOG,
-                "before": {"type": "integer", "minimum": 0},
+                "before": {"type": "integer", "minimum": 0, "maximum": MAX_SEQ},
             },
             "required": ["iban"],
             "additionalProperties": False,
@@ -439,14 +515,24 @@ def explain_payment(conn: Any, arguments: Mapping[str, Any]) -> dict[str, Any]:
     if payment is None:
         raise _ToolError("invalid_arguments", "payment: give a hold id (H001) or a log position.")
     log, scenario = _which_log(conn, _text(arguments, "log"), _text(arguments, "scenario"))
+    # A position is plain digits; anything else is looked up as a hold id.
+    # Digits of other scripts ("²", "١٢") are neither, and so is a position
+    # too large for any log: both are unknown payments, not crashes.
+    wanted: str | int = payment
+    if payment.isdigit():
+        wanted = int(payment) if payment.isascii() and len(payment) <= 15 else -1
     try:
-        found = graph.trace(conn, log, payment)
+        if wanted == -1:
+            raise KeyError(payment)
+        found = graph.trace(conn, log, wanted)
     except KeyError:
         where = f"scenario {scenario}'s log ({log})" if scenario else f"log {log}"
         raise _ToolError("unknown_payment",
                          f"There is no payment {payment} in {where}. A payment is a hold id "
                          "(H001) or the position of its payment_decision entry.") from None
-    pay = found["payment"]
+    pay = found["payment"]  # the same dict as found["trace"]["payment"]
+    for field in GROUND_TRUTH:
+        pay.pop(field, None)
     seq, payee, account = pay["seq"], str(pay.get("payee") or ""), pay.get("account")
     lines = [{"text": text, "tone": "plain"} for text in graph.trace_lines(found)]
     history = rejections = None
@@ -456,8 +542,10 @@ def explain_payment(conn: Any, arguments: Mapping[str, Any]) -> dict[str, Any]:
                       "the graph has no history for it."})
     else:
         history = graph.account_history(conn, iban, log_id=log, before_seq=seq)
-        rejections = rejections_by_payee(history["rejected_as_wrong_account"], payee)
-        task = (found["task"] or {}).get("number") or 1
+        ties = payee_ties(history, payee, came_from=found["came_from"])
+        rejections = rejections_by_payee(history["rejected_as_wrong_account"], payee, ties=ties,
+                                         user_checked=True)
+        task = (found["task"] or {}).get("number") or 0  # 0: outside any task
         starts = [row["seq"] for row in _rows(conn, TASK_STARTS, log=log)]
         view = connections_view(_without_wrong_account(history), task=task, starts=starts,
                                 typed_back=graph.mistyped(conn, log, seq))
@@ -494,7 +582,8 @@ def account_history(conn: Any, arguments: Mapping[str, Any]) -> dict[str, Any]:
                          f"The graph has never seen account {fmt_iban(iban)}: no document, "
                          "vendor file, instruction or payment names it.")
     history = graph.account_history(conn, iban, log_id=log, before_seq=before)
-    rejections = rejections_by_payee(history["rejected_as_wrong_account"], payee)
+    ties = payee_ties(history, payee) if payee else []
+    rejections = rejections_by_payee(history["rejected_as_wrong_account"], payee, ties=ties)
     lines = graph.history_lines(_without_wrong_account(history))
     lines += ["  " + row["text"] for row in
               rejection_lines(rejections, many_logs=log is None, before=False)]
@@ -509,14 +598,14 @@ def _suspicion_line(row: Mapping[str, Any]) -> str:
     rejected, on_file, paid = row["rejected_for"], row["on_file_for"], row["paid_to"]
     if rejected:
         parts.append("Rejected as the wrong account for " + ", ".join(
-            f"{r['payee']} ({_times(r['times'])})" for r in rejected) + ".")
+            f"{shown_name(r['payee'])} ({_times(r['times'])})" for r in rejected) + ".")
     if on_file:
         parts.append("On file in other logs for " + ", ".join(
-            f"{r['payee']} ({r['logs']} log{'' if r['logs'] == 1 else 's'})"
+            f"{shown_name(r['payee'])} ({r['logs']} log{'' if r['logs'] == 1 else 's'})"
             for r in on_file) + ".")
     if paid:
         parts.append("Paid to " + ", ".join(
-            f"{r['payee']} ({_times(r['times'])})" for r in paid) + ".")
+            f"{shown_name(r['payee'])} ({_times(r['times'])})" for r in paid) + ".")
     if row["rejected_only_for_other_payees"]:
         parts.append("Every rejection was for a payee other than the ones it is on file for or "
                      "was paid to: it may be their real account, used for the wrong payee.")

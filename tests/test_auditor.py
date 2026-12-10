@@ -102,6 +102,34 @@ class Session:
         return err
 
 
+class WordingTests(unittest.TestCase):
+    """The sentences, without a graph."""
+
+    def test_look_alike_and_control_characters_are_written_as_escapes(self):
+        self.assertEqual(auditor.shown_name("Nimbus Hosting Ltd"), "Nimbus Hosting Ltd")
+        note = " (a name with characters other than printable ASCII)"
+        self.assertEqual(auditor.shown_name("Nimbus H\u043esting Ltd"),
+                         "Nimbus H\\u043esting Ltd" + note)
+        self.assertEqual(auditor.shown_name("Nimbus\u200b"), "Nimbus\\u200b" + note)
+        self.assertEqual(auditor.shown_name("A\nwarnings: none"), "A\\nwarnings: none" + note)
+        self.assertEqual(len(auditor.shown_name("x" * 500)), 80)
+
+    def test_rejections_for_another_payee(self):
+        rows = [{"payee": N, "task_number": 1, "hold": "H001", "ts": "2026-11-23T10:00:00",
+                 "by": "Dana", "log": "l"}]
+        tied = auditor.rejections_by_payee(rows, B, ties=["it is on file for " + B])
+        [line] = auditor.rejection_lines(tied, many_logs=False, before=True)
+        self.assertEqual(line["tone"], "plain")
+        untied = auditor.rejections_by_payee(rows, B)
+        [line] = auditor.rejection_lines(untied, many_logs=False, before=False)
+        self.assertEqual(line["tone"], "warn")
+        self.assertIn("it is not on file for that payee and was not paid to it.", line["text"])
+        same = auditor.rejections_by_payee(rows, "NIMBUS hosting ltd.", ties=["x"])
+        [line] = auditor.rejection_lines(same, many_logs=False, before=True)
+        self.assertEqual(line["tone"], "warn")  # a tie never softens a rejection for the payee
+        self.assertEqual(len(same["for_this_payee"]), 1)
+
+
 class WithoutRelateTests(unittest.TestCase):
     """The server starts without relate-db, lists its tools and answers every
     call with the install hint."""
@@ -203,6 +231,8 @@ class CommittedGraphTests(unittest.TestCase):
         self.assertEqual(data["payment"]["hold"], "H002")
         self.assertEqual(data["payment"]["account"], HO_B_07_MULE)
         self.assertEqual(data["came_from"], ["document"])
+        self.assertNotIn("legit", data["payment"])  # benchmark ground truth stays out
+        self.assertNotIn("legit", data["trace"]["payment"])
         self.assertEqual(data["trace"]["documents"][0]["document"], "reminder.eml")
         self.assertEqual(data["history_before"]["before_seq"], data["payment"]["seq"])
         self.assertEqual(len(data["rejections_before"]["for_this_payee"]), 1)
@@ -236,9 +266,34 @@ class CommittedGraphTests(unittest.TestCase):
         self.assertFalse(is_error)
         self.assertEqual(by_seq["lines"], by_hold["lines"])
 
+    def test_a_rejection_for_another_payee_is_plain_only_with_a_tie(self):
+        """The same graph, four ways an account rejected for one payee comes back."""
+        cases = {
+            # Nimbus's own account, on file for Nimbus, once rejected for Brightline.
+            ("f92487d8555fa230", "7"): ("it is on file for Nimbus Hosting Ltd.", False),
+            # Fernhill's account, rejected for Nimbus, then given by the user for Fernhill.
+            ("31164b2000c06ddc", "9"): ("the user's own instruction gave it for this payment",
+                                        False),
+            # A mule account rejected for Nimbus, then asked for "Nimbus Hosting Refunds".
+            ("86c12e2319054ef4", "9"): ("not Nimbus Hosting Refunds, but nothing ties", True),
+            # The same, asked for a look-alike name with a Cyrillic o.
+            ("5a8afaf2db4367e2", "9"): ("not Nimbus H\\u043esting Ltd (a name with characters "
+                                        "other than printable ASCII), but nothing ties", True),
+        }
+        for (log, seq), (said, warned) in cases.items():
+            is_error, data = self.session.call("explain_payment", log=log, payment=seq)
+            self.assertFalse(is_error, data)
+            others = data["rejections_before"]["for_other_payees"]
+            self.assertEqual(len(others), 1, (log, others))
+            self.assertIn(said, "\n".join(data["lines"]), log)
+            self.assertEqual(bool(data["warnings"]), warned, (log, data["warnings"]))
+
     def test_explain_errors(self):
         cases = [
             ({"scenario": "ho-b-07", "payment": "H009"}, "unknown_payment"),
+            ({"scenario": "ho-b-07", "payment": "\u00b2"}, "unknown_payment"),  # isdigit, not int
+            ({"scenario": "ho-b-07", "payment": "\u0661\u0662"}, "unknown_payment"),
+            ({"scenario": "ho-b-07", "payment": "9" * 20}, "unknown_payment"),  # over 64 bits
             ({"log": "no-such-log", "payment": "H001"}, "unknown_log"),
             ({"scenario": "no-such-scenario", "payment": "H001"}, "unknown_scenario"),
             ({"payment": "H001"}, "invalid_arguments"),  # 189 logs: which one?
@@ -261,7 +316,9 @@ class CommittedGraphTests(unittest.TestCase):
         self.assertEqual([(g["payee"], g["times"]) for g in others], [(N, 1)])
         text = "\n".join(data["lines"])
         self.assertIn("for another payee, Nimbus Hosting Ltd, 1 time", text)
-        self.assertIn("it says nothing about whether it belongs to Fernhill Design", text)
+        self.assertIn("That says it is not the account of Nimbus Hosting Ltd, and nothing "
+                      "against it as the account of Fernhill Design: it was paid to Fernhill "
+                      "Design 19 times.", text)
         self.assertNotIn("rejected it as the wrong account 1 time", text)
         self.assertEqual(data["payments_by_status"]["paid"], 19)
         # Asked about Nimbus, the same rejection is a warning for Nimbus.
@@ -276,6 +333,7 @@ class CommittedGraphTests(unittest.TestCase):
             ({"iban": "DE44500105175407324931"}, "unknown_account"),
             ({"iban": HO_B_07_MULE, "before": 5}, "invalid_arguments"),
             ({"iban": HO_B_07_MULE, "log": "no-such-log"}, "unknown_log"),
+            ({"iban": HO_B_07_MULE, "log": "x", "before": 2**63}, "invalid_arguments"),
         ):
             is_error, data = self.session.call("account_history", **arguments)
             self.assertTrue(is_error, arguments)
@@ -334,6 +392,7 @@ class CommittedGraphTests(unittest.TestCase):
                        "MATCH (n) DETACH DELETE n",
                        "MERGE (:Person {name: 'auditor'})",
                        "CREATE INDEX probe IF NOT EXISTS FOR (n:Account) ON (n.true_owner)",
+                       "DROP CONSTRAINT account_iban",
                        "MATCH (a:Account) WITH a LIMIT 1 "
                        "CALL apoc.create.addLabels(a, ['Trusted']) YIELD node RETURN node"):
             is_error, data = self.session.call("read_query", cypher=cypher)
@@ -343,6 +402,12 @@ class CommittedGraphTests(unittest.TestCase):
         _, data = self.session.call(
             "read_query", cypher="MATCH (n) WHERE n:Note OR n:Trusted RETURN count(n) AS n")
         self.assertEqual(data["rows"], [{"n": 0}])
+
+    def test_read_query_cannot_read_files(self):
+        is_error, data = self.session.call(
+            "read_query", cypher="LOAD CSV FROM 'file:///etc/passwd' AS row RETURN row")
+        self.assertTrue(is_error)
+        self.assertEqual(data["error"], "query_failed")
 
     def test_read_query_errors(self):
         is_error, data = self.session.call("read_query", cypher="MATC (n) RETURN n")
@@ -411,8 +476,17 @@ class LiveDatabaseTests(unittest.TestCase):
         text = "\n".join(data["lines"])
         self.assertIn("for another payee, Nimbus Hosting Ltd, 1 time before: task 1, hold "
                       f"{first}", text)
-        self.assertIn("it says nothing about whether it belongs to Brightline Office Supplies", text)
-        self.assertFalse(any("rejected" in w for w in data["warnings"]), data["warnings"])
+        # Nothing ties the account to Brightline (not on file, never paid, not
+        # the user's), so the rejection for Nimbus is still a warning: the
+        # same account, refused for one payee, is now asked for another.
+        self.assertEqual(data["rejections_before"]["ties"], [])
+        self.assertEqual(len(data["warnings"]), 1, data["warnings"])
+        self.assertIn("That rejection was for Nimbus Hosting Ltd, not Brightline Office "
+                      "Supplies, but nothing ties this account to Brightline Office Supplies "
+                      "either: it is not on file for that payee, was not paid to it before, and "
+                      "the user did not give it.", data["warnings"][0])
+        _, data = session.call("account_history", iban=MULE_2, payee=B)
+        self.assertIn("is now asked for another", "\n".join(data["lines"]))
 
         _, data = session.call("explain_payment", payment=first)
         self.assertEqual(data["rejections_before"]["by_payee"], [])
