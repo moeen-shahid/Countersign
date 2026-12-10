@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Countersign: graph explorer</title>
+<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="graph.css">
+<script src="graph.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#gx-list">Skip to the graph as a list</a>
+
+<header class="top" id="top">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true"></span>
+    <span class="brand-word">Countersign</span>
+    <span class="brand-ver">graph explorer</span>
+  </div>
+  <nav class="tabs" aria-label="Views"><a href="/">Back to the console</a></nav>
+  <form class="gx-search" id="gx-search" role="search">
+    <label class="gx-source"><span class="field-label">Graph</span> <select id="gx-source" aria-label="Which graph to explore"></select></label>
+    <input type="text" id="gx-q" placeholder="IBAN, payee, scenario or hold id" aria-label="Search the graph" maxlength="200" autocomplete="off">
+    <button type="submit" class="btn">Search</button>
+  </form>
+  <div class="top-actions">
+    <button type="button" class="btn" id="btn-theme">Dark</button>
+  </div>
+</header>
+
+<main id="main" class="gx" tabindex="-1">
+  <div class="gx-results" id="gx-results" aria-live="polite" hidden></div>
+  <div class="gx-body">
+    <section class="gx-canvas panel" aria-labelledby="gx-title">
+      <div class="gx-head">
+        <h1 id="gx-title">The audit log as a graph</h1>
+        <p class="note" id="gx-notice" aria-live="polite"></p>
+      </div>
+      <div class="gx-scroll" id="gx-scroll"></div>
+    </section>
+    <aside class="gx-side" id="gx-side" aria-label="Details"></aside>
+  </div>
+  <details class="gx-list panel" id="gx-list" open>
+    <summary id="gx-list-title">The same graph as a list</summary>
+    <div id="gx-list-body"></div>
+  </details>
+</main>
+
+<div class="gate" id="gate" role="alert" hidden>
+  <div class="gate-card">
+    <p class="gate-brand">Countersign</p>
+    <p class="gate-text">Open the link printed in the terminal where Countersign is running, then open the graph from the console. The link carries a one-time key for this console.</p>
+  </div>
+</div>
+
+<noscript><p class="noscript">This page needs JavaScript. Nothing is loaded from outside this machine.</p></noscript>
+</body>
+</html>
