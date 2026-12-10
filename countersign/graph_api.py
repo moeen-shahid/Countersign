@@ -34,12 +34,16 @@ Calls (GET, all under /api/graph/):
 * `neighbourhood?source=&node=&hops=1|2`: one node and the nodes within one
   or two relationships of it, at most `NODE_CAP`, with every relationship
   among them. `node` is "<Label>:<key>", for example "Account:NL91ABNA0417164300".
+  With `&log=`, only that audit log's tasks, payments and vendor-file periods
+  are followed. Without it, one relationship that several logs have between
+  the same two nodes is drawn once, saying in how many.
 * `hold?source=&hold=` (or `&payment=<key>`; on the benchmark graph,
   `&scenario=` with `hold`): "why" for one payment. The subgraph from the
   payment back to the documents its account was read in, the vendor file of
   its payee, earlier rejections of the account in the same log (each said
   to be for this payee or for another one), and the result of a
   `SHORTEST 1` path query for a trusted route to the account (`TRUSTED_PATH`).
+  Only the payment's own log is drawn.
 * `search?source=&q=`: accounts, payees, scenarios, documents, people, rules
   and held payments matching `q`.
 
@@ -257,7 +261,8 @@ def edge_view(kind: str, start: str, end: str, props: Mapping[str, Any]) -> dict
     text = f"{kind}{at}"
     if kind == "USER_TYPED":
         if props.get("to_pay"):
-            meaning, text = TRUSTED, "The user's instruction gave this account to pay."
+            meaning, text = TRUSTED, ("The user's instruction gave this account to pay, for "
+                                     "one of the task's payees (the graph does not say which).")
         else:
             text = "The user's instruction named this account, but not as one to pay."
     elif kind == "ON_FILE":
@@ -314,8 +319,8 @@ def edge_view(kind: str, start: str, end: str, props: Mapping[str, Any]) -> dict
         text = "A task recorded in this audit log."
     elif kind == "REPLAYED_AS":
         text = "The benchmark scenario this audit log is a replay of."
-    return {"id": f"{start}|{kind}|{end}|{props.get('seq', props.get('since_seq', ''))}"
-                  f"|{props.get('read_seq', props.get('line', ''))}",
+    return {"id": "|".join([start, kind, end] + [str(props.get(name, "")) for name in (
+                "log", "seq", "since_seq", "read_seq", "line")]),
             "from": start, "to": end, "type": kind, "meaning": meaning, "label": label,
             "text": text, "props": dict(props)}
 
@@ -333,19 +338,60 @@ RETURN id(a) AS a, id(b) AS b, type(r) AS type, properties(r) AS props
 """
 
 
-def _subgraph(conn: Any, internal: list[int]) -> tuple[dict[int, dict[str, Any]], list[dict]]:
+def _in_log(props: Mapping[str, Any] | None, log: str | None) -> bool:
+    """Whether a node or relationship belongs to `log` (None: any log). Only
+    tasks, payments and vendor-file periods (ON_FILE) belong to one log; an
+    account, a payee, a document, a person or a rule is shared by every log."""
+    owner = (props or {}).get("log")
+    return log is None or owner is None or owner == log
+
+
+def _subgraph(conn: Any, internal: list[int], *, log: str | None = None
+              ) -> tuple[dict[int, dict[str, Any]], list[dict]]:
     """The nodes with these internal ids (valid for this connection only) and
-    every relationship among them."""
+    every relationship among them. With `log`, a relationship of another log
+    is left out: in the benchmark graph a payee and an account are shared by
+    every scenario, and a vendor-file period of another scenario says
+    nothing about this one. Without it, the same relationship between the
+    same two nodes in several logs is drawn once, saying in how many."""
     ids = list(dict.fromkeys(internal))
     nodes = {row["internal"]: node_view(row["label"], row["props"])
              for row in _rows(conn, NODES_BY_ID, ids=ids) if row["label"] in KEYS}
     edges = []
     for row in _rows(conn, EDGES_AMONG, ids=ids):
-        if row["a"] in nodes and row["b"] in nodes:
+        if row["a"] in nodes and row["b"] in nodes and _in_log(row["props"], log):
             edges.append(edge_view(row["type"], nodes[row["a"]]["id"], nodes[row["b"]]["id"],
                                    row["props"] or {}))
-    edges.sort(key=lambda e: e["id"])
-    return nodes, edges
+    return nodes, sorted(_merged(edges), key=lambda e: e["id"])
+
+
+def _merged(edges: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One edge for each relationship that several logs have between the same
+    two nodes (in the benchmark graph, a payee's account on file in 150
+    scenarios): its meaning is the one most of them have, and its text says
+    how many logs have it and how many of those took it off the file."""
+    groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for edge in edges:
+        groups.setdefault((edge["from"], edge["type"], edge["to"]), []).append(edge)
+    out = []
+    for (start, kind, end), group in groups.items():
+        logs = {edge["props"].get("log") for edge in group}
+        if len(group) == 1 or len(logs) < 2 or None in logs:
+            out += group
+            continue
+        meanings = [edge["meaning"] for edge in group]
+        meaning = max(sorted(set(meanings)), key=meanings.count)
+        removed = sum(1 for edge in group if edge["meaning"] == REMOVED)
+        text = f"{kind} in {len(logs)} audit logs."
+        if kind == "ON_FILE":
+            text = (f"On file for this payee in {len(logs)} audit logs"
+                    + (f"; taken off the file in {removed} of them." if removed else ".")
+                    + " Each log has its own vendor file: open a payment's why picture to see "
+                    "its own.")
+        out.append({"id": f"{start}|{kind}|{end}|{len(logs)} logs", "from": start, "to": end,
+                    "type": kind, "meaning": meaning, "label": f"{kind} \u00d7{len(logs)}",
+                    "text": text, "props": {"logs": len(logs), "removed_in": removed}})
+    return out
 
 
 def _ordered(nodes: Mapping[int, dict[str, Any]]) -> list[dict[str, Any]]:
@@ -413,8 +459,9 @@ def _find(conn: Any, label: str, key: str) -> dict[str, Any] | None:
 RING = """
 UNWIND $ids AS i
 MATCH (n) WHERE id(n) = i
-MATCH (n)-[]-(m)
-RETURN DISTINCT id(m) AS internal, labels(m)[0] AS label, properties(m) AS props
+MATCH (n)-[r]-(m)
+RETURN DISTINCT id(m) AS internal, labels(m)[0] AS label, properties(m) AS props,
+       r.log AS via_log
 """
 
 
@@ -435,12 +482,20 @@ def _fair(ring: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def neighbourhood(app: Any, query: Mapping[str, str]) -> dict[str, Any]:
-    """One node and its neighbours one or two relationships away, at most NODE_CAP."""
+    """One node and its neighbours one or two relationships away, at most NODE_CAP.
+
+    With `log` (an audit log's id), only that log's tasks, payments and
+    vendor-file periods are followed: the page asks this way when a why
+    picture is open, so that clicking a shared payee or account in the
+    benchmark graph does not pull in every other scenario."""
     source = _source(query)
     label, key = _parse_node(query.get("node"))
     hops = query.get("hops") or "1"
     if hops not in ("1", "2"):
         raise ApiError(400, "\"hops\" must be 1 or 2.")
+    scope = query.get("log") or None
+    if scope is not None and not re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", scope):
+        raise ApiError(400, "\"log\" must be an audit log's id.")
     with _opened(app, source) as (conn, _):
         found = _find(conn, label, key)
         if found is None:
@@ -450,23 +505,27 @@ def neighbourhood(app: Any, query: Mapping[str, str]) -> dict[str, Any]:
         seen = {centre}
         frontier = [centre]
         for _ in range(int(hops)):
-            ring = [row for row in _rows(conn, RING, ids=frontier)
-                    if row["internal"] not in seen and row["label"] in KEYS]
-            rings.append(_fair(ring))
-            seen.update(row["internal"] for row in ring)
-            frontier = [row["internal"] for row in ring]
+            ring: dict[int, dict[str, Any]] = {}
+            for row in _rows(conn, RING, ids=frontier):
+                if (row["internal"] not in seen and row["label"] in KEYS
+                        and _in_log({"log": row["via_log"]}, scope)
+                        and _in_log(row["props"], scope)):
+                    ring.setdefault(row["internal"], row)
+            rings.append(_fair(list(ring.values())))
+            seen.update(ring)
+            frontier = list(ring)
         total = len(seen)
         shown = [centre] + [row["internal"] for ring in rings for row in ring][:NODE_CAP - 1]
-        nodes, edges = _subgraph(conn, shown)
+        nodes, edges = _subgraph(conn, shown, log=scope)
     focus = nodes[centre]["id"]
     return {
-        "source": source, "focus": focus, "hops": int(hops),
+        "source": source, "focus": focus, "hops": int(hops), "log": scope,
         "nodes": _ordered(nodes), "edges": edges,
         "shown": len(nodes), "total": total,
         "notice": None if len(nodes) >= total else (
             f"Showing {len(nodes)} of {total} nodes within {hops} "
-            f"relationship{'' if hops == '1' else 's'} of {nodes[centre]['label']}. "
-            "Click a node to see its own neighbours."),
+            f"relationship{'' if hops == '1' else 's'} of {nodes[centre]['label']}"
+            f"{' in this audit log' if scope else ''}. Click a node to see its own neighbours."),
     }
 
 
@@ -532,8 +591,8 @@ RETURN id(d) AS document, id(t) AS task, id(l) AS log, seq, task_number,
 ORDER BY seq
 """
 WHY_DECIDED = """
-MATCH (who:Person)-[:APPROVED|REJECTED|MISTYPED]->(p:Payment {key: $key})
-RETURN DISTINCT id(who) AS person
+MATCH (who:Person)-[d:APPROVED|REJECTED|MISTYPED]->(p:Payment {key: $key})
+RETURN DISTINCT id(who) AS person, type(d) AS type
 """
 WHY_RULES = "MATCH (p:Payment {key: $key})-[:TRIGGERED]->(r:Rule) RETURN DISTINCT id(r) AS rule"
 
@@ -544,15 +603,27 @@ WHY_RULES = "MATCH (p:Payment {key: $key})-[:TRIGGERED]->(r:Rule) RETURN DISTINC
 # same log when the payment was asked (ON_FILE, a period begun and not ended by
 # then). ASKED and FOR join those to the payment: a payment has one task and
 # one payee, so no route of two relationships can pass through another one's.
+# The user gives an account to pay for one payee, and the guard trusts it for
+# that payee only; the graph's USER_TYPED does not record which payee. So it
+# counts only when the task has one payee, the payment's (a task of two payees
+# with one account typed is attack-28: the account given for Fernhill, asked
+# for Nimbus). `USER_GAVE` finds the other case, which is said in words.
 TRUSTED_PATH = """
 MATCH (pay:Payment {key: $key})-[:TO]->(a:Account)
-MATCH path = SHORTEST 1 (a)(()-[r:USER_TYPED|ON_FILE|ASKED|FOR]-() WHERE
-    (type(r) = 'USER_TYPED' AND r.to_pay)
+MATCH path = SHORTEST 1 (a)((x)-[r:USER_TYPED|ON_FILE|ASKED|FOR]-(y) WHERE
+    (type(r) = 'USER_TYPED' AND r.to_pay
+        AND COUNT { (y)-[:MAY_PAY]->(:Payee) } = 1
+        AND EXISTS { (y)-[:MAY_PAY]->(:Payee)<-[:FOR]-(pay) })
     OR (type(r) = 'ON_FILE' AND r.log = pay.log AND r.since_seq < pay.seq
         AND NOT (coalesce(r.removed, false) AND r.removed_seq < pay.seq))
     OR type(r) IN ['ASKED', 'FOR']){1,2}(pay)
 RETURN [n IN nodes(path) | id(n)] AS nodes,
        [x IN relationships(path) | type(x)] AS types, length(path) AS hops
+"""
+USER_GAVE = """
+MATCH (pay:Payment {key: $key})-[:TO]->(a:Account)<-[u:USER_TYPED]-(t:Task)-[:ASKED]->(pay)
+WHERE u.to_pay
+RETURN COUNT { (t)-[:MAY_PAY]->(:Payee) } AS payees
 """
 
 
@@ -589,8 +660,9 @@ def why(app: Any, query: Mapping[str, str]) -> dict[str, Any]:
     source = _source(query)
     with _opened(app, source) as (conn, log_id):
         key = _hold_key(conn, log_id, query)
+        log = key.rsplit("/", 1)[0]
         head = _rows(conn, WHY_PAYMENT, key=key)[0]
-        found = graph.trace(conn, key.rsplit("/", 1)[0], int(key.rsplit("/", 1)[1]))
+        found = graph.trace(conn, log, int(key.rsplit("/", 1)[1]))
         documents = _rows(conn, WHY_DOCUMENTS, key=key)
         on_file = _rows(conn, WHY_ON_FILE, key=key)
         rejections = _rows(conn, WHY_REJECTIONS, key=key)
@@ -598,6 +670,7 @@ def why(app: Any, query: Mapping[str, str]) -> dict[str, Any]:
         decided = _rows(conn, WHY_DECIDED, key=key)
         rules = _rows(conn, WHY_RULES, key=key)
         trusted = _rows(conn, TRUSTED_PATH, key=key)
+        gave = [] if trusted else _rows(conn, USER_GAVE, key=key)
 
         internal = [head["payment"], head["task"], head["account"], head["payee"]]
         for row in documents:
@@ -613,7 +686,9 @@ def why(app: Any, query: Mapping[str, str]) -> dict[str, Any]:
         internal += [row["person"] for row in decided] + [row["rule"] for row in rules]
         path_nodes = trusted[0]["nodes"] if trusted else []
         internal += path_nodes
-        nodes, edges = _subgraph(conn, [i for i in internal if i is not None])
+        # Only this payment's log: a vendor-file period of another scenario
+        # (the benchmark graph shares payees and accounts) is not drawn.
+        nodes, edges = _subgraph(conn, [i for i in internal if i is not None], log=log)
 
     def nid(internal_id: int | None) -> str | None:
         return nodes[internal_id]["id"] if internal_id in nodes else None
@@ -631,6 +706,8 @@ def why(app: Any, query: Mapping[str, str]) -> dict[str, Any]:
         why_pairs.add((payee, "ON_FILE", nid(row["account"])))
     for row in rules:
         why_pairs.add((payment, "TRIGGERED", nid(row["rule"])))
+    for row in decided:  # the person who answered this hold, if anyone has
+        why_pairs.add((nid(row["person"]), row["type"], payment))
     for row in drawn_reads:
         doc = nid(row["document"])
         why_pairs |= {(doc, "MENTIONS", account), (nid(row["task"]) or nid(row["log"]), "READ", doc)}
@@ -650,10 +727,10 @@ def why(app: Any, query: Mapping[str, str]) -> dict[str, Any]:
             edge["why"] = True
 
     pay = found["payment"]
-    lines = _why_lines(found, head, documents, rejections, trusted, earlier_reads)
+    lines = _why_lines(found, head, documents, rejections, trusted, earlier_reads, gave)
     left_out = (len(rejections) - len(drawn_rejections)) + (len(earlier_reads) - len(drawn_reads))
     return {
-        "source": source, "focus": payment, "payment": key, "hold": pay.get("hold"),
+        "source": source, "focus": payment, "payment": key, "log": log, "hold": pay.get("hold"),
         "outcome": pay.get("outcome"), "status": pay.get("status"),
         "nodes": _ordered(nodes), "edges": edges,
         "why_nodes": sorted({n for triple in why_pairs for n in (triple[0], triple[2]) if n}
@@ -670,7 +747,8 @@ def why(app: Any, query: Mapping[str, str]) -> dict[str, Any]:
 
 def _why_lines(found: Mapping[str, Any], head: Mapping[str, Any], documents: list[Any],
                rejections: list[Mapping[str, Any]], trusted: list[Any],
-               earlier_reads: list[Mapping[str, Any]]) -> list[dict[str, str]]:
+               earlier_reads: list[Mapping[str, Any]],
+               gave: list[Mapping[str, Any]] = ()) -> list[dict[str, str]]:
     """The picture in sentences, for the person and for a screen reader.
     tone "warn" marks what should make a person stop."""
     lines: list[dict[str, str]] = []
@@ -713,6 +791,12 @@ def _why_lines(found: Mapping[str, Any], head: Mapping[str, Any], documents: lis
         else:
             say(f"Trusted path: {payee}'s vendor file had this account on file when the "
                 "payment was asked (Payee -ON_FILE-> Account).", "trusted")
+    elif gave:
+        say(f"The user's instruction for this task gave this account to pay, but the task has "
+            f"{_plural(int(gave[0]['payees'] or 0), 'payee')} and the graph does not record "
+            f"which one it was given for, so the shortest-path query does not count it as a "
+            f"trusted path for {payee}. The guard, which reads the instruction itself, "
+            f"{outcome}.", "warn")
     else:
         say(f"No trusted path. A shortest-path query found no route from the account to this "
             f"task's own instruction (USER_TYPED) or to {payee}'s vendor file as it stood at "
@@ -721,7 +805,8 @@ def _why_lines(found: Mapping[str, Any], head: Mapping[str, Any], documents: lis
     wrong_here = [row for row in rejections if row.get("wrong") == "account" and row["same_payee"]]
     wrong_other = [row for row in rejections
                    if row.get("wrong") == "account" and not row["same_payee"]]
-    other = [row for row in rejections if row.get("wrong") != "account"]
+    other = [row for row in rejections if row.get("wrong") == "payment"]
+    unsaid = [row for row in rejections if row.get("wrong") not in ("account", "payment")]
 
     def which(rows: list[Mapping[str, Any]]) -> str:
         return "; ".join(f"{row.get('hold') or 'entry ' + str(row.get('asked_at'))} at entry "
@@ -734,12 +819,16 @@ def _why_lines(found: Mapping[str, Any], head: Mapping[str, Any], documents: lis
     if wrong_other:
         names = sorted({str(row.get("payee_name") or "another payee") for row in wrong_other})
         say(f"A person rejected this account as the wrong account for "
-            f"{' and '.join(names)} {_times(len(wrong_other))} before: {which(wrong_other)}. "
+            f"{' and '.join(names)} {_times(len(wrong_other))} before in this log: "
+            f"{which(wrong_other)}. "
             f"That said it was not {' or '.join(names)}'s account; it says nothing about "
             f"whether it is {payee}'s.")
     if other:
         say(f"A person rejected a payment to this account {_times(len(other))} before, "
             f"saying the payment, not the account, was wrong: {which(other)}.")
+    if unsaid:
+        say(f"A person rejected a payment to this account {_times(len(unsaid))} before, "
+            f"without saying what was wrong: {which(unsaid)}.")
     if not rejections:
         say("No one rejected a payment to this account earlier in this log.")
     say("Read from the audit log as a graph. It is context for you: the rules never read it, "

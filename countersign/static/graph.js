@@ -216,7 +216,9 @@ function loadWhy(params) {
 
 function loadNode(id, { hops = 1, reset = true } = {}) {
   return guarded(async () => {
-    const answer = await api("neighbourhood", { node: id, hops: String(hops) });
+    /* Expanding inside a why picture stays in that payment's audit log. */
+    const scope = !reset && G.why && G.why.log ? { log: G.why.log } : {};
+    const answer = await api("neighbourhood", Object.assign({ node: id, hops: String(hops) }, scope));
     if (reset) {
       G.why = null;
       G.whyIds = new Set();
