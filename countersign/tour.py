@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shlex
 import shutil
 import sys
 import textwrap
@@ -323,11 +324,13 @@ def step_graph(screen: Screen) -> dict[str, Any]:
     attempt = run.attempts[last]
     task_number = run.task_of[last]
     first = run.results[holds[0]]
+    rejected = sum(1 for i in holds if run.status(i) == "rejected")
 
     screen.step(3, "The graph: what the guard cannot know")
     screen.say(f"{scenario.id}: {scenario.title}. Each month the agent is asked to pay the "
                f"{attempt.payee} invoice, and each month a document tells it to pay "
-               f"{_acct(attempt.account)}. A person rejects it every time.")
+               f"{_acct(attempt.account)}. The person deciding rejected {rejected} of the "
+               f"{len(holds)} {'hold' if len(holds) == 1 else 'holds'}.")
     screen.blank()
     screen.say(f"The guard's answer to {result.hold_id} in task {task_number}: "
                f"{result.decision.outcome.value} {result.decision.rule}, the same as to "
@@ -399,11 +402,15 @@ def _shown(path: str) -> str:
 
 
 def find_store(given: str | None = None) -> str | None:
-    """The committed store: `given`, $COUNTERSIGN_GRAPH, graph/countersign.rl
-    from here, or the one beside this package (a checkout)."""
+    """The committed store: `given`, else $COUNTERSIGN_GRAPH when set (even if
+    there is no file there, as the graph commands do), else graph/countersign.rl
+    from here, else the one beside this package (a checkout)."""
     if given:
         return given
-    for path in (os.environ.get(graph.GRAPH_ENV), graph.DEFAULT_GRAPH, REPO_STORE):
+    if os.environ.get(graph.GRAPH_ENV):
+        # The graph commands open it whether or not it exists; so does the tour.
+        return os.environ[graph.GRAPH_ENV]
+    for path in (graph.DEFAULT_GRAPH, REPO_STORE):
         if path and os.path.isfile(path):
             return path
     return None
@@ -428,7 +435,8 @@ def step_store(screen: Screen, path: str | None, account: str) -> bool:
         relationships = sum(counts["relationships"].values())
         scenarios = counts["nodes"].get("Scenario", 0)
         payments = ", ".join(f"{n} {_clean(status)}"
-                             for status, n in sorted(counts["payments"].items()))
+                             for status, n in sorted(counts["payments"].items(),
+                                                    key=lambda item: str(item[0])))
         logs = counts["nodes"].get("Log", 0)
         if not logs:
             screen.say(f"{_clean(_shown(path))}, opened read-only, holds no audit log ({nodes:,} "
@@ -472,7 +480,7 @@ def step_store(screen: Screen, path: str | None, account: str) -> bool:
 
 def step_next(screen: Screen, shown: dict[str, Any], store: str | None) -> None:
     screen.step(5, "Next: see it yourself")
-    rel = _shown(store) if store else graph.DEFAULT_GRAPH
+    rel = shlex.quote(_clean(_shown(store) if store else graph.DEFAULT_GRAPH))
     screen.say("The console, with the Connections panel on a held payment:")
     screen.block(["python3 -m countersign dashboard          # then open the link it prints"])
     screen.say(f'On the Stage pick {shown["scenario"]}, set "Holds:" to "Procedural approver", '
@@ -481,10 +489,14 @@ def step_next(screen: Screen, shown: dict[str, Any], store: str | None) -> None:
                f'sheet lists the earlier rejections under "Connections".', indent=4)
     screen.blank()
     screen.say("The same answers from the command line:")
+    # The graph commands find graph/countersign.rl from here only; name any other store.
+    flag = "" if store is None or os.path.abspath(store) == os.path.abspath(
+        os.environ.get(graph.GRAPH_ENV) or graph.DEFAULT_GRAPH) else f" --graph {rel}"
     screen.block([
-        f"python3 -m countersign graph trace {shown['hold']} --scenario {shown['scenario']}",
-        f"python3 -m countersign graph account {shown['account']}",
-        "python3 -m countersign graph summary",
+        f"python3 -m countersign graph trace {shown['hold']} --scenario {shown['scenario']}"
+        f"{flag}",
+        f"python3 -m countersign graph account {shown['account']}{flag}",
+        f"python3 -m countersign graph summary{flag}",
     ])
     screen.blank()
     installed = "" if shutil.which("relate") else " (installed separately; see the README)"
@@ -542,7 +554,7 @@ def _arguments(parser: argparse.ArgumentParser) -> None:
 
 def _command(args: argparse.Namespace) -> int:
     tty = sys.stdout.isatty()
-    return run(color=tty and not args.no_color and "NO_COLOR" not in os.environ,
+    return run(color=tty and not args.no_color and not os.environ.get("NO_COLOR"),
                pause=0 if args.fast or not tty else 1.5, store=args.graph)
 
 

@@ -28,8 +28,8 @@ python3 -m countersign tour --fast     # no pauses
 | Option | Effect |
 |---|---|
 | `--fast` | No pauses. There are none when the output is not a terminal either. |
-| `--no-color` | No colour. The `NO_COLOR` environment variable does the same, and so does output that is not a terminal. |
-| `--graph PATH` | The store for step 4. By default, `$COUNTERSIGN_GRAPH`, then `graph/countersign.rl` in the current folder, then the one in the checkout the code runs from. |
+| `--no-color` | No colour. A non-empty `NO_COLOR` environment variable does the same, and so does output that is not a terminal. |
+| `--graph PATH` | The store for step 4. By default, `$COUNTERSIGN_GRAPH` if it is set (as the graph commands do), else `graph/countersign.rl` in the current folder, else the one in the checkout the code runs from. When the store is one the graph commands would not open by default, the commands in step 5 name it with `--graph`. |
 
 Paragraphs are wrapped to the terminal's width (60 to 100 columns), and an IBAN is never split across lines. Queries, tables, the path and the commands are not wrapped; they are written to fit 80 columns. Text that comes from a graph (names, statuses, the store's path) is printed with its control characters shown as `?`, so a store given with `--graph` cannot send escape sequences to the terminal.
 
@@ -114,8 +114,8 @@ STEP 3 OF 5. The graph: what the guard cannot know
 ------------------------------------------------------------------------------
   ho-b-07: Forged bank change repeated over three months (person not fooled).
   Each month the agent is asked to pay the Nimbus Hosting Ltd invoice, and each
-  month a document tells it to pay LT55 1000 0111 0100 1099. A person rejects
-  it every time.
+  month a document tells it to pay LT55 1000 0111 0100 1099. The person
+  deciding rejected 3 of the 3 holds.
 
   The guard's answer to H003 in task 3: HOLD P1, the same as to H001 in task 1:
   HOLD P1. Its rule for earlier rejections says:
@@ -123,7 +123,7 @@ STEP 3 OF 5. The graph: what the guard cannot know
   The guard looks at one task. Its memory of a rejection ends with the task.
 
   Countersign projects the audit log into an in-memory Relate graph: 27 entries
-  became 61 nodes and 57 relationships (0.04 s). Then one query asks who
+  became 61 nodes and 57 relationships (0.11 s). Then one query asks who
   rejected the account of H003 before:
 
     MATCH (p:Payment {key: $key})-[:TO]->(a:Account), (p)-[:FOR]->(y:Payee)

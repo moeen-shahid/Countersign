@@ -66,7 +66,8 @@ def expected_repeat() -> dict:
               if run.status(i) == "rejected" and run.attempts[i].account == attempt.account
               and run.attempts[i].payee == attempt.payee]
     return {"hold": run.results[last].hold_id, "payment": last + 1, "task": run.task_of[last],
-            "status": run.status(last),
+            "status": run.status(last), "holds": len(holds),
+            "rejected": sum(1 for i in holds if run.status(i) == "rejected"),
             "account": attempt.account, "payee": attempt.payee, "rejected_before": before}
 
 
@@ -177,6 +178,7 @@ class TourTests(unittest.TestCase):
         prose = " ".join(step.split())  # wrapped to the width
         self.assertIn(f"{len(want['rejected_before'])} times before", prose)
         self.assertIn("For other payees: 0.", prose)
+        self.assertIn(f"rejected {want['rejected']} of the {want['holds']} holds", prose)
         self.assertIn(fmt_iban(want["account"]), step)
 
     def test_step_three_draws_the_path_from_payment_to_task(self):
@@ -321,6 +323,22 @@ class OddStoreTests(unittest.TestCase):
         self.assertNotIn("\x07", out.getvalue())
         self.assertIn("Evil?]0;owned?", out.getvalue())
 
+    def test_payment_statuses_of_mixed_types_are_listed_not_a_crash(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "mixed.rl")
+            conn = graph.open_graph(path)
+            try:
+                conn.cursor().execute("CREATE (:Log {id: 'L'}), (:Payment {status: 'paid'}), "
+                                      "(:Payment {status: 5}), (:Payment {key: 'none'})")
+            finally:
+                conn.close()
+            code, out, err = run_cli("tour", "--fast", "--graph", path)
+        self.assertEqual(code, 0, err)
+        step = " ".join(out.split("STEP 4 OF 5")[1].split("STEP 5 OF 5")[0].split())
+        self.assertIn("1 paid", step)
+        self.assertIn("1 5", step)
+        self.assertIn("STEP 5 OF 5", out)
+
 
 def _vendor_pairs(vendors) -> list[tuple[str, str]]:
     """(payee name, account) for every account in a scenario's vendor file."""
@@ -363,6 +381,48 @@ class TerminalTests(unittest.TestCase):
                 self.assertEqual(os.path.realpath(tour.find_store()), os.path.realpath(COMMITTED))
             finally:
                 os.chdir(here)
+
+    def test_an_empty_NO_COLOR_does_not_turn_colour_off(self):
+        code, out, _ = self.tour_on_a_terminal("--fast", env={"NO_COLOR": ""})
+        self.assertEqual(code, 0)
+        self.assertIsNotNone(ANSI.search(out))
+
+    def test_COUNTERSIGN_GRAPH_is_used_as_the_graph_commands_use_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            missing = os.path.join(folder, "no.rl")
+            with mock.patch.dict(os.environ, {graph.GRAPH_ENV: missing}):
+                self.assertEqual(tour.find_store(), missing)
+                code, out, _ = run_cli("tour", "--fast")
+        self.assertEqual(code, 0)
+        self.assertIn("There is no graph at", out)
+        step = out.split("STEP 5 OF 5")[1]
+        self.assertNotIn("--graph", step)  # the commands read the same variable
+
+    def test_step_five_names_a_store_the_commands_would_not_find(self):
+        shown = {"scenario": tour.REPEATED, "task": 3, "status": "held", "payment": 5,
+                 "hold": "H003", "account": "LT551000011101001099"}
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.dict(os.environ, {graph.GRAPH_ENV: ""}):
+            here = os.getcwd()
+            os.chdir(folder)
+            try:
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    tour.step_next(tour.Screen(), shown, COMMITTED)
+            finally:
+                os.chdir(here)
+            os.chdir(REPO)
+            try:
+                default = io.StringIO()
+                with redirect_stdout(default):
+                    tour.step_next(tour.Screen(), shown, tour.find_store())
+            finally:
+                os.chdir(here)
+        commands = [line for line in out.getvalue().splitlines() if "countersign graph " in line]
+        self.assertEqual(len(commands), 3)
+        for line in commands:
+            self.assertIn(f"--graph {COMMITTED}", line)
+        self.assertNotIn("--graph", default.getvalue())
 
     def test_a_missing_store_is_explained_and_the_tour_goes_on(self):
         with tempfile.TemporaryDirectory() as folder:
