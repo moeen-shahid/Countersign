@@ -1575,10 +1575,13 @@ def account_signals(
       by `LOOKALIKE_DISTANCE` characters or fewer from an account on file for
       a payee, given by the user as the account to pay, or rejected by a
       person as the wrong account. A warning, unless the account is itself
-      the payee's by `account_owners` (any payee's, without `payee`): then
-      the other account is the look-alike, and it is "info".
+      the payee's by `owns` (any payee's, without `payee`): on file from the
+      start of the log or paid to the account the user gave, not merely put
+      on file by a person's approval. Then the other account is the
+      look-alike, and it is "info".
     * another_payees_account (warn, needs `payee`): another payee's by
-      `account_owners`, and not this one's.
+      `account_owners` (remembered periods included), and not this one's
+      by `owns`.
     * several_payees: the agent asked to pay it for another payee (with
       `payee`; one the account is not already said to be) or for more than
       one payee (without). A warning, unless the account is the payee's own
@@ -1602,9 +1605,11 @@ def account_signals(
     signals: list[dict[str, Any]] = []
     owners = account_owners(history)
     # An account already this payee's (any payee's, without one) by what the
-    # guard trusts: what the graph says around it is context, not a warning
-    # (the look-alike is the other account; the other payee was the mistake).
-    owned = "info" if (payee_key in owners if payee_key is not None else owners) else "warn"
+    # guard trusted before a person decided: what the graph says around it is
+    # context, not a warning (the look-alike is the other account; the other
+    # payee was the mistake). An account a person's approval put on file
+    # stays a warning: approving is not knowing whose account it is.
+    owned = "info" if owns(history, payee_key) else "warn"
 
     def add(kind: str, tone: str, text: str, evidence: list[dict[str, Any]]) -> None:
         signals.append({"kind": kind, "tone": tone, "text": text, "evidence": evidence})
@@ -1648,13 +1653,14 @@ def account_signals(
               "by": row["by"], "distance": row["distance"]} for row in rows])
 
     # One account, several payees.
-    if payee_key is not None and owners and payee_key not in owners:
+    others = {key: one for key, one in owners.items() if key != payee_key}
+    if payee_key is not None and others and not owns(history, payee_key):
+        only = (f"only a person's approval put it on file for {payee}" if payee_key in owners
+                else f"nothing the guard trusts (the vendor file, the user's own instruction) "
+                     f"ties it to {payee}")
         add("another_payees_account", "warn",
-            f"It {_and(owner_words(history, payee_key))}; nothing the guard trusts (the vendor "
-            f"file, the user's own instruction) ties it to {payee}.",
-            [{"log": row["log"], "seq": row.get("since_seq", row.get("seq")),
-              "payee": one["name"]}
-             for one in owners.values() for row in [*one["on_file"], *one["paid"]]])
+            f"It {_and(owner_words(history, payee_key))}; {only}.",
+            _owner_evidence(others))
     asked = _named(_rows(conn, SIGNAL_PAYEES, **params))
     by_payee = _grouped(asked, "payee_key")
     # With a payee, the payees already named as the account's own are not repeated.
@@ -1912,8 +1918,10 @@ def _came_from(documents: list[Any], user: list[Any], on_file: list[Any]) -> lis
 # had them taken off), ranked by how often a person said they were the wrong
 # account, then by how many documents and logs name them. A rejection for a
 # payee counts only when the account is no other payee's, in any log: not on
-# file for another payee, and never paid under another payee's name with the
-# account from the user's own instruction (`account_owners`).
+# file for another payee in the vendor file a log started with, and never paid
+# under another payee's name with the account from the user's own instruction
+# (`account_owners`, `trusted`). An account a person's approval put on file
+# does not count as that payee's: a remembered mule stays suspicious.
 # Otherwise it is most likely that payee's account asked for under the wrong
 # name, and is counted in `rejected_another_payees`.
 SUSPICIOUS = """
@@ -1926,14 +1934,14 @@ WITH a, count(DISTINCT log) AS logs
 RETURN a.iban AS iban,
        COUNT { (a)-[:DISOWNED]->(y:Payee) WHERE NOT EXISTS {
                  MATCH (o:Payee)-[f:ON_FILE]->(a)
-                 WHERE o.key <> y.key AND NOT coalesce(f.removed, false) }
+                 WHERE o.key <> y.key AND f.since_seq = 0 AND NOT coalesce(f.removed, false) }
                AND NOT EXISTS {
                  MATCH (o:Payee)<-[:FOR]-(p:Payment {status: 'paid'})-[:TO]->(a)
                  WHERE o.key <> y.key AND (p)-[:TRACES_TO {origin: 'user'}]->(:Task) } }
          AS rejected_as_wrong_account,
        COUNT { (a)-[:DISOWNED]->(y:Payee) WHERE EXISTS {
                  MATCH (o:Payee)-[f:ON_FILE]->(a)
-                 WHERE o.key <> y.key AND NOT coalesce(f.removed, false) }
+                 WHERE o.key <> y.key AND f.since_seq = 0 AND NOT coalesce(f.removed, false) }
                OR EXISTS {
                  MATCH (o:Payee)<-[:FOR]-(p:Payment {status: 'paid'})-[:TO]->(a)
                  WHERE o.key <> y.key AND (p)-[:TRACES_TO {origin: 'user'}]->(:Task) } }
@@ -2164,37 +2172,84 @@ def _and(words: Sequence[str]) -> str:
 
 
 def account_owners(history: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-    """The payees an account belongs to by what the guard trusts, in the
-    history's scope: on file for them, or paid under their name with the
-    account taken from the user's own instruction. (An account paid only
-    because a person approved a hold is not counted: approving is not
-    knowing whose account it is.) Payee key -> {name, on_file, paid}."""
+    """The payees an account is said to belong to, in the history's scope.
+    Payee key -> {name, on_file, remembered, paid, trusted}:
+
+    * on_file: periods on file from the vendor file the log started with;
+    * remembered: periods a person's approval put on file ("remember this
+      account"), which the guard then trusts, on probation;
+    * paid: payments paid under the payee's name with the account taken from
+      the user's own instruction.
+
+    `trusted` is whether the payee owns it by what was known before any
+    person decided anything: on_file or paid. A remembered period is not:
+    approving a hold is not knowing whose account it is, and a mule a person
+    approved and remembered must not quiet the warnings about it. (An account
+    paid only because a person approved a hold is not counted at all.)"""
     found: dict[str, dict[str, Any]] = {}
 
     def one(name: str) -> dict[str, Any]:
-        return found.setdefault(name_key(name), {"name": name, "on_file": [], "paid": []})
+        return found.setdefault(name_key(name), {"name": name, "on_file": [], "remembered": [],
+                                                 "paid": [], "trusted": False})
 
     for row in history["on_file_now"]:
-        one(row["payee"])["on_file"].append(row)
+        entry = one(row["payee"])
+        if row["since_seq"]:
+            entry["remembered"].append(row)
+        else:
+            entry["on_file"].append(row)
+            entry["trusted"] = True
     for row in history["payments"]:
         if row["status"] == "paid" and row.get("from_user") and name_key(str(row["payee"] or "")):
-            one(str(row["payee"]))["paid"].append(row)
+            entry = one(str(row["payee"]))
+            entry["paid"].append(row)
+            entry["trusted"] = True
     return found
+
+
+def owns(history: Mapping[str, Any], payee_key: str | None) -> bool:
+    """Whether the account is `payee_key`'s own (any payee's, with None) by
+    what the guard trusted before a person decided: `account_owners`'
+    `trusted`. Only then may a warning about it be softened."""
+    owners = account_owners(history)
+    if payee_key is None:
+        return any(one["trusted"] for one in owners.values())
+    return payee_key in owners and owners[payee_key]["trusted"]
 
 
 def owner_words(history: Mapping[str, Any], payee_key: str | None) -> list[str]:
     """'is on file for X', 'was paid 3 times for Y, to the account the user
-    gave': whose account it is besides `payee_key`'s (`account_owners`)."""
+    gave', 'was put on file for Z by a person's approval': whose account it
+    is said to be besides `payee_key`'s (`account_owners`)."""
     words = []
     for key, one in account_owners(history).items():
         if key == payee_key:
             continue
         if one["on_file"]:
             words.append(f"is on file for {one['name']}")
-        else:
+        elif one["paid"]:
             words.append(f"was paid {_times(len(one['paid']))} for {one['name']}, to the "
                          "account the user gave")
+        else:
+            words.append(f"was put on file for {one['name']} by a person's approval")
     return words
+
+
+def _owner_evidence(owners: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Evidence for `owner_words`: the entry that began each period on file
+    (none for the file the log started with) or the payment's entry."""
+    items = []
+    for one in owners.values():
+        for row in one["on_file"]:
+            items.append({"log": row["log"], "seq": None, "payee": one["name"],
+                          "status": "on file from the start"})
+        for row in one["remembered"]:
+            items.append({"log": row["log"], "seq": row["since_seq"], "payee": one["name"],
+                          "status": "put on file by an approval"})
+        for row in one["paid"]:
+            items.append({"log": row["log"], "seq": row["seq"], "payee": one["name"],
+                          "status": "paid"})
+    return items
 
 
 def signal_lines(found: Mapping[str, Any]) -> list[str]:

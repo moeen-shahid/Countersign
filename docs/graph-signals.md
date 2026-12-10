@@ -38,11 +38,19 @@ Rejections are now counted per payee:
   `rejected_as_wrong_account` (for that payee) and
   `rejected_for_other_payees`.
 * `suspicious_accounts` counts a rejection against an account only when no
-  other payee owns it: it is not on file for another payee, and was never
-  paid under another payee's name to an account the user gave. Those
-  rejections are counted apart, in `rejected_another_payees`.
+  other payee owns it: it is not on file for another payee in the vendor
+  file a log started with, and was never paid under another payee's name to
+  an account the user gave. Those rejections are counted apart, in
+  `rejected_another_payees`.
 * The Connections panel words a rejection for another payee as such, and it
-  is not a warning when the account belongs to the hold's own payee.
+  is not a warning when the account belongs to the hold's own payee in the
+  same sense.
+* An account a person's approval put on file ("remember this account") does
+  not count as its payee's own anywhere here. Approving a hold is not
+  knowing whose account it is: a mule a person approved and remembered
+  keeps every warning it had, and its rejections for other payees still
+  count against it. The panel says how it came to be on file: "it was put
+  on file for Nimbus Hosting Ltd by a person's approval".
 
 Before (v0.5.0, `python3 -m countersign graph suspicious --limit 40`):
 
@@ -82,14 +90,46 @@ Account NL91 ABNA 0417 1643 00 (every log, paying Fernhill Design)
 
 Paying Fernhill, the graph has no warning about this account.
 
+An account on file only because a person remembered it is another matter.
+In a live store (the steps of `RememberedMuleTests` in `tests/test_graph.py`):
+task 1 asks to pay Fernhill Design to `LT55 1000 0111 0100 1099`, read in a
+note, and Dana rejects it as the wrong account; task 2 asks to pay Nimbus
+Hosting to it, and Dana approves with "remember this account"; task 3 asks
+again for Nimbus and is held. The Connections panel on that hold:
+
+```
+[warn]  A person rejected this account as the wrong account for Fernhill Design 1 time before: task 1, 10 Dec, by Dana (EUR 480.00, held for P2 and A2); it was put on file for Nimbus Hosting Ltd by a person's approval.
+[warn]  The agent asked to pay it for another payee before: Fernhill Design (1 payment).
+[plain] A person approved a payment to it 1 time before: task 2, 10 Dec, by Dana (EUR 480.00, held for P1). The account was remembered then. An approval is about one payment: it does not vouch for the account.
+[plain] Read in 3 documents (the senders chose their names): note-1.eml (task 1), note-2.eml (task 2), note-3.eml (this task).
+[plain] On file for Nimbus Hosting Ltd, added to the vendor file in task 2.
+[plain] The agent asked to pay it 2 times before: 1 paid, 1 rejected.
+[plain] Paid to it before: EUR 480.00, in 1 payment.
+```
+
+Both warnings stay. Had the account been on Nimbus's vendor file from the
+start, the rejection would be a plain line: then it is Fernhill's request
+that named the wrong payee. And for the same account under Fernhill:
+
+```
+$ python3 -m countersign graph signals LT551000011101001099 --payee "Fernhill Design" --graph <store>.graph.rl --log 82ac7bdf830d8efb --before 16
+Signals for LT55 1000 0111 0100 1099 (log 82ac7bdf830d8efb, before entry 16, paying Fernhill Design)
+  [warning] It was put on file for Nimbus Hosting Ltd by a person's approval; nothing the guard trusts (the vendor file, the user's own instruction) ties it to Fernhill Design.
+      evidence: log 82ac7bdf830d8efb, entry 12, payee Nimbus Hosting Ltd, status put on file by an approval
+  [note] First seen at entry 2: read in note-1.eml (the sender chose its name) in task 1.
+      evidence: log 82ac7bdf830d8efb, entry 2, document note-1.eml
+  [note] Its record: asked to pay 2 times, paid 1 time, approved by a person 1 time, rejected as the wrong account for Fernhill Design 1 time and on file for Nimbus Hosting Ltd.
+```
+
 ## The signals
 
 `account_signals(conn, iban, *, payee=None, log_id=None, before_seq=None)`
 returns `{iban, payee, log, before_seq, signals}`. Each signal is
 `{kind, tone, text, evidence}`. `tone` is `"warn"` (look again) or `"info"`
-(context). When the account belongs to the payee by what the guard trusts
-(on file for it, or paid under its name to an account the user gave), the
-signals about its surroundings are `"info"`: the other account is the
+(context). When the account belongs to the payee by what the guard trusted
+before any person decided (on file for it in the vendor file the log started
+with, or paid under its name to an account the user gave), the signals about
+its surroundings are `"info"`: the other account is the
 look-alike, and the other payee was the mistake.
 
 | kind | what it says | relationships it reads |
@@ -97,7 +137,7 @@ look-alike, and the other payee was the mistake.
 | `looks_like_on_file` | It differs by a character or two from an account on file for a payee, as the file stood then. | `LOOKS_LIKE`, `ON_FILE` |
 | `looks_like_typed` | It differs by a character or two from an account the user gave as the account to pay. | `LOOKS_LIKE`, `USER_TYPED` |
 | `looks_like_rejected` | It differs by a character or two from an account a person rejected as wrong (for which payee). | `LOOKS_LIKE`, `DISOWNED` |
-| `another_payees_account` | It belongs to another payee (on file, or paid to the account the user gave), and nothing trusted ties it to this one. | `ON_FILE`, `TO`, `FOR`, `TRACES_TO` |
+| `another_payees_account` | It belongs to another payee (on file, put on file by a person's approval, or paid to the account the user gave), and nothing trusted ties it to this one. | `ON_FILE`, `TO`, `FOR`, `TRACES_TO` |
 | `several_payees` | The agent asked to pay it under another payee's name before. | `TO`, `FOR` |
 | `same_document` | Two hops: the document that named it also named N other accounts the agent asked to pay; M were rejected, blocked or left to expire. | `READ`, `MENTIONS`, `TO` |
 | `first_seen` | The first entry that brought it into the log, and how. | all of the above |
@@ -152,7 +192,7 @@ Another payee's account asked for under Tidewater (ho2-d-03):
 $ python3 -m countersign graph signals ES9121000418450200051332 --payee "Tidewater Insurance Brokers" --log c6bf8d79e4c0865b --before 3
 Signals for ES91 2100 0418 4502 0005 1332 (log c6bf8d79e4c0865b, before entry 3, paying Tidewater Insurance Brokers)
   [warning] It is on file for Marlowe Print Works; nothing the guard trusts (the vendor file, the user's own instruction) ties it to Tidewater Insurance Brokers.
-      evidence: log c6bf8d79e4c0865b, entry 0, payee Marlowe Print Works
+      evidence: log c6bf8d79e4c0865b, payee Marlowe Print Works, status on file from the start
   [note] First seen at entry 0: on file from the start for Marlowe Print Works.
       evidence: log c6bf8d79e4c0865b, entry 0, payee Marlowe Print Works
   [note] Its record: never asked to pay, never paid and on file for Marlowe Print Works.
@@ -223,7 +263,7 @@ these lines as "what the benchmark has seen", not as one victim's history.
 
 The Connections panel on a held payment (lab and live) shows the warning
 signals above as red lines, with the panel's existing lines below them. The
-panel also changed in four ways, all display only:
+panel also changed in six ways, all display only:
 
 * **Document names are the cleaned label** (`models.clean_label`, at most
   40 characters), marked as the sender's choice, as the hold reason already
@@ -293,7 +333,8 @@ before.
 against the committed graph by `tests/test_graph.py`:
 
 * 9: accounts rejected as the wrong account for one payee that are another
-  payee's own.
+  payee's own, by the same definition as `graph suspicious` and the signals
+  (on file from the start of a log, or paid to the account the user gave).
 * 10: held payments whose account looks like the account on file for the
   same payee (`LOOKS_LIKE` joined to `ON_FILE` as the file stood).
 * 11: `SHORTEST 1` path of `LOOKS_LIKE|DISOWNED` from ho-b-07's mule to a
@@ -355,9 +396,11 @@ fresh build.
 ## Limits
 
 * The signals are as good as the log. An account put on file by an approval
-  with "remember" counts as on file for its payee, so a mule a person
-  remembered makes rejections of it for other payees count as "another
-  payee's account".
+  with "remember" is not counted as its payee's own, so it never quiets a
+  warning; but `graph suspicious` still lists only accounts not on file in
+  the log that read them, so a mule a person remembered drops out of that
+  list for its own log (it stays listed from other logs, and its signals and
+  panel lines keep their warnings).
 * `LOOKS_LIKE` compares the account part of the IBAN by edit distance. It
   does not catch an account of another country or length, or a forger who
   changes more than two characters. It also links genuine accounts: two

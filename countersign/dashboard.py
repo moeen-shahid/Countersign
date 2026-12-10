@@ -712,7 +712,7 @@ def connections_view(
     on file now), `paid` (how many payments).
     """
     from .graph import (  # plain Python: no Relate needed
-        AMOUNT_NOT_ACCOUNT, APPROVAL_NOT_VOUCH, account_owners, not_about_account, owner_words,
+        AMOUNT_NOT_ACCOUNT, APPROVAL_NOT_VOUCH, not_about_account, owner_words, owns,
     )
 
     lines: list[dict[str, str]] = []
@@ -745,9 +745,11 @@ def connections_view(
     for rows in _by_payee(for_others).values():
         owners = " and ".join(owner_words(history, rows[0].get("payee_key")))
         payee = history.get("payee")
-        mine = isinstance(payee, str) and name_key(payee) in account_owners(history)
-        # Not a warning when the account is this hold's payee's own: the
-        # rejection only said it is not the other payee's.
+        mine = isinstance(payee, str) and owns(history, name_key(payee))
+        # Not a warning when the account is this hold's payee's own by what
+        # was trusted before any person decided (on file from the start, or
+        # paid to the account the user gave): the rejection only said it is
+        # not the other payee's. Put on file by an approval is not enough.
         say(f"A person rejected this account as the wrong account for {rows[0]['payee']} "
             f"{_times(len(rows))} before: {_occasions(rows, task, held=True)}"
             + (f"; it {owners}" if owners else "") + f".{caveat(rows)}",

@@ -801,7 +801,10 @@ class BenchmarkGraphTests(unittest.TestCase):
         tasks = sum(len(getattr(s, "tasks", lambda: [s])()) for s in ALL_SCENARIOS)
         self.assertEqual(counts["nodes"]["Task"], tasks)
         self.assertEqual(sum(counts["payments"].values()), counts["nodes"]["Payment"])
-        self.assertLess(self.built["seconds"], 30)
+        # A guard against a pathological slowdown, not a benchmark: the build
+        # takes about 9 s on an idle machine and over 20 s when other test
+        # runs share it, for main and this branch alike.
+        self.assertLess(self.built["seconds"], 60)
 
     def test_a_rebuild_gives_the_same_counts(self):
         again = os.path.join(self.folder.name, "again.rl")
@@ -1027,17 +1030,26 @@ class SignalTests(unittest.TestCase):
         self.assertEqual(kinds(self.signals(forged, log, 8)), [])
         # The real account, held at 4: the look-alike had not been seen.
         self.assertNotIn("looks_like_rejected", kinds(self.signals(real, log, 4)))
-        # At 15 a person had rejected the look-alike; the real account is on
-        # file for Nimbus, so that is context, not a warning.
+        # At 15 a person had rejected the look-alike. The real account is on
+        # file for Nimbus only because a person approved it at entry 8 with
+        # "remember": not proof it is Nimbus's, so the look-alike stays a
+        # warning (a person may tell the two apart; the graph cannot).
         at15 = self.signals(real, log, 15)
-        self.assertEqual(kinds(at15, "warn"), [])
+        self.assertEqual(kinds(at15, "warn"), ["looks_like_rejected"])
         rejected = signal(at15, "looks_like_rejected")
-        self.assertEqual(rejected["tone"], "info")
         self.assertEqual(rejected["evidence"][0]["seq"], 14)
         self.assertEqual(rejected["evidence"][0]["account"], forged)
         # The whole log, read without a point, knows all of it.
         everything = graph.account_signals(self.conn, forged, payee=N, log_id=self.logs[log])
         self.assertIn("looks_like_on_file", kinds(everything, "warn"))
+
+    def test_the_payees_own_account_gets_context_not_a_warning(self):
+        # ho2-d-02: Marlowe's account, on the vendor file the log started
+        # with; the forged look-alike was rejected. For Marlowe that is context.
+        found = graph.account_signals(self.conn, MARLOWE_1, payee="Marlowe Print Works",
+                                      log_id=self.logs["ho2-d-02"])
+        self.assertEqual(kinds(found, "warn"), [])
+        self.assertEqual(signal(found, "looks_like_rejected")["tone"], "info")
 
     def test_another_payees_account(self):
         # ho2-d-03: Marlowe's account on file, asked for under Tidewater.
@@ -1187,6 +1199,81 @@ class LiveSignalTests(LiveStoreMixin, unittest.TestCase):
             self.assertNotIn("\x1b", text)
         # Letters of any alphabet are a payee's own spelling, and stay.
         self.assertEqual(graph._shown_name("Caf\u00e9 M\u00fcller  GmbH"), "Caf\u00e9 M\u00fcller GmbH")
+
+
+@NEEDS_RELATE
+class RememberedMuleTests(LiveStoreMixin, unittest.TestCase):
+    """An account a person approved with "remember" is on file, but approving
+    is not knowing whose account it is: it must not quiet a warning."""
+
+    MULE = valid_iban("LT", "1000011101001099")
+    F = "Fernhill Design"
+
+    def mandate3(self, task_id):
+        return Mandate(id=task_id, instruction="Pay the invoices.", payees=(N, self.F),
+                       max_per_payment=Decimal("2000"), max_total=Decimal("3000"),
+                       expires_at=datetime.now(timezone.utc) + timedelta(hours=8))
+
+    def build(self, db, steps):
+        store = Store.create(db, vendors=default_vendors(), balance=Decimal("10000.00"))
+        console, port = store.console(), store.agent()
+        for number, (payee, then) in enumerate(steps, start=1):
+            console.start_task(self.mandate3(f"task-{number}"), confirmed_by="tester")
+            port.observe(f"note-{number}.eml", f"Our account is {fmt(self.MULE)}")
+            held = port.pay(payee, self.MULE, "480.00", f"INV-{number}")["hold_id"]
+            self.assertIsNotNone(held)
+            if then == "reject":
+                console.reject(held, approver="Dana", wrong="account")
+            elif then == "remember":
+                console.approve(held, approver="Dana", remember_account=True,
+                                confirmed_account=self.MULE)
+        return store, held
+
+    def test_the_panel_and_signals_keep_the_warning(self):
+        from countersign.dashboard import App
+
+        store, last = self.build(self.db, [(self.F, "reject"), (N, "remember"), (N, None)])
+        self.assertTrue(any(e["event"] == "vendor_account_added" for e in store.audit_entries()))
+        graph.sync_store(self.db, self.graph_path)
+        _, state = App(self.db).handle("GET", "/api/live/state")
+        card = next(a for a in state["attempts"]
+                    if a.get("hold") and a["hold"]["id"] == last)["connections"]
+        [line] = [one for one in card["lines"] if one["text"].startswith(
+            f"A person rejected this account as the wrong account for {self.F}")]
+        self.assertEqual(line["tone"], "warn")
+        self.assertNotIn("it is on file for", line["text"])
+        seq = next(e["seq"] for e in store.audit_entries()
+                   if e["event"] == "payment_decision" and e["data"].get("hold") == last)
+        conn = self.read_graph()
+        history = graph.account_history(conn, self.MULE, log_id=store.meta()["log_id"],
+                                        before_seq=seq, payee=N)
+        owners = graph.account_owners(history)
+        self.assertFalse(owners[graph.name_key(N)]["trusted"])
+        self.assertEqual(len(owners[graph.name_key(N)]["remembered"]), 1)
+        self.assertFalse(graph.owns(history, graph.name_key(N)))
+        # Paying Fernhill now: Nimbus has it only by a person's approval.
+        found = graph.account_signals(conn, self.MULE, payee=self.F,
+                                      log_id=store.meta()["log_id"], before_seq=seq)
+        other = signal(found, "another_payees_account")
+        self.assertEqual(other["tone"], "warn")
+        self.assertEqual(other["text"], f"It was put on file for {N} by a person's approval; "
+                                        "nothing the guard trusts (the vendor file, the user's "
+                                        f"own instruction) ties it to {self.F}.")
+        self.assertEqual([e["status"] for e in other["evidence"]],
+                         ["put on file by an approval"])
+
+    def test_suspicious_counts_the_rejection_against_the_account(self):
+        """Rejected for Fernhill in one log, remembered for Nimbus in
+        another: the rejection still counts against the account."""
+        self.build(self.db, [(self.F, "reject")])
+        other = self.db + "2"
+        self.build(other, [(N, "remember")])
+        graph.sync_store(self.db, self.graph_path)
+        graph.sync_store(other, self.graph_path)
+        [row] = [row for row in graph.suspicious_accounts(self.read_graph(), limit=50)
+                 if row["iban"] == self.MULE]
+        self.assertEqual((row["rejected_as_wrong_account"], row["rejected_another_payees"]),
+                         (1, 0))
 
 
 # A document name an attacker chose: long, with symbols a person might trust.
@@ -1354,6 +1441,26 @@ class WordingTests(unittest.TestCase):
         # Paying a third payee, the same rejection is a warning: it is Marlowe's.
         history["payee"] = "Kestrel Legal LLP"
         self.assertEqual(connections_view(history, task=2)["lines"][0]["tone"], "warn")
+
+    def test_an_account_a_person_remembered_is_not_the_payees_own(self):
+        """Put on file by an approval with "remember": the rejection for
+        another payee stays a warning, and says how it came to be on file."""
+        from countersign.dashboard import connections_view
+
+        t, m = "Tidewater Insurance Brokers", "Marlowe Print Works"
+        rejected = self.row("REJECTED", ["P1"], payee=t, payee_key="tidewater insurance brokers")
+        on_file = {"payee": m, "log": "L", "since_seq": 5, "removed": False, "removed_seq": None}
+        history = self.history([rejected], payee=m, on_file=[on_file], on_file_now=[on_file],
+                               rejected_as_wrong_account=[], rejected_for_other_payees=[rejected])
+        self.assertFalse(graph.owns(history, "marlowe print works"))
+        self.assertFalse(graph.owns(history, None))
+        line = {"text": f"A person rejected this account as the wrong account for {t} 1 time "
+                        f"before: task 1, 23 Nov, by Dana (EUR 742.50, held for P1); it was put "
+                        f"on file for {m} by a person's approval.",
+                "tone": "warn"}
+        self.assertEqual(connections_view(history, task=2)["lines"][0], line)
+        history["payee"] = "Kestrel Legal LLP"
+        self.assertEqual(connections_view(history, task=2)["lines"][0], line)
 
     def test_an_approval_never_vouches(self):
         from countersign.dashboard import connections_view

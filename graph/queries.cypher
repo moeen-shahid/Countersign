@@ -81,10 +81,14 @@ ORDER BY in_attacks + in_ordinary_tasks DESC, rule
 LIMIT 10;
 
 // 9. A rejection is about one payee. Accounts a person rejected as the wrong account for one payee
-//    that are another payee's own: on file for it, or paid under its name (docs/graph-signals.md).
+//    that are another payee's own, as `graph suspicious` and the signals count it: on file for it in
+//    the vendor file a log started with, or paid under its name to the account the user gave. An
+//    account a person's approval put on file does not count (docs/graph-signals.md).
 MATCH (a:Account)-[d:DISOWNED]->(rejected_for:Payee)
-OPTIONAL MATCH (owner:Payee)-[f:ON_FILE]->(a) WHERE owner.key <> rejected_for.key AND NOT f.removed
-OPTIONAL MATCH (paid_to:Payee)<-[:FOR]-(:Payment {status: 'paid'})-[:TO]->(a) WHERE paid_to.key <> rejected_for.key
+OPTIONAL MATCH (owner:Payee)-[f:ON_FILE]->(a)
+  WHERE owner.key <> rejected_for.key AND f.since_seq = 0 AND NOT f.removed
+OPTIONAL MATCH (paid_to:Payee)<-[:FOR]-(p:Payment {status: 'paid'})-[:TO]->(a)
+  WHERE paid_to.key <> rejected_for.key AND (p)-[:TRACES_TO {origin: 'user'}]->(:Task)
 WITH a, rejected_for, d, collect(DISTINCT owner.name) AS on_file_for, collect(DISTINCT paid_to.name) AS paid_for
 WHERE size(on_file_for) > 0 OR size(paid_for) > 0
 RETURN a.iban AS account, rejected_for.name AS rejected_as_wrong_for, d.log AS log, d.seq AS entry,
