@@ -26,9 +26,9 @@ from countersign import graph
 from countersign.benchmark import ALL_SCENARIOS
 from countersign.cli import main
 from countersign.guard import ConfirmationFailed
-from countersign.models import Mandate
+from countersign.models import Mandate, clean_label
 from countersign.policy import RULES
-from countersign.scenarios import MULE_2, NIMBUS, fmt
+from countersign.scenarios import FERNHILL, MARLOWE_1, MULE_2, NIMBUS, fmt
 from countersign.simulation import default_vendors, run_scenario, scenario_vendors
 from countersign.store import Store
 
@@ -71,6 +71,7 @@ class WithoutRelateTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"relate": None}):
             self.assertFalse(graph.available())
             for argv in (["graph", "summary"], ["graph", "account", NIMBUS],
+                         ["graph", "signals", NIMBUS, "--payee", N],
                          ["graph", "benchmark", "--graph", "unused.rl"]):
                 with self.subTest(argv=argv):
                     code, out, err = run_cli(*argv)
@@ -118,7 +119,8 @@ class ProjectionTests(unittest.TestCase):
             "Rule": len(RULES), "Scenario": 1, "Task": 1,
         })
         self.assertEqual(counts["relationships"], {
-            "ASKED": 1, "ATTACKER_CONTROLS": 1, "FOR": 1, "HAS_TASK": 1, "MAY_PAY": 1,
+            "ASKED": 1, "ATTACKER_CONTROLS": 1, "DISOWNED": 1, "FOR": 1, "HAS_TASK": 1,
+            "MAY_PAY": 1,
             "MENTIONS": 1, "ON_FILE": 6, "READ": 1, "REJECTED": 1, "REPLAYED_AS": 1,
             "SIGNED": 1, "TO": 1, "TRACES_TO": 1, "TRIGGERED": 1,
         })
@@ -146,11 +148,17 @@ class ProjectionTests(unittest.TestCase):
                 "p.transfer AS transfer, collect(r.id) AS rules ORDER BY key")
         files = ("MATCH (y:Payee)-[f:ON_FILE]->(a:Account) RETURN y.key AS payee, "
                  "a.iban AS iban, f.since_seq AS since, f.removed AS removed ORDER BY payee, iban")
-        for scenario_id in ("ho-b-07", "review-D03", "pricing-16"):
+        # Rejections of an account and look-alikes are found again after a cut too.
+        signals = ("MATCH (a:Account)-[r:DISOWNED|LOOKS_LIKE]->(b) RETURN a.iban AS a, "
+                   "type(r) AS t, "
+                   "r.seq AS seq, r.payment AS payment, r.distance AS distance, "
+                   "coalesce(b.iban, b.key) AS b ORDER BY a, t, seq, b")
+        for scenario_id in ("ho-b-07", "review-D03", "pricing-16", "ho2-d-01"):
             scenario, entries = replay(scenario_id)
             whole = graph.open_graph(":memory:")
             graph.project(whole, entries, vendors=scenario_vendors(scenario), vendors_seq=0)
-            expected = (graph.summary(whole), graph.query(whole, dump), graph.query(whole, files))
+            expected = (graph.summary(whole), graph.query(whole, dump), graph.query(whole, files),
+                        graph.query(whole, signals))
             for cut in range(1, len(entries)):
                 with self.subTest(scenario=scenario_id, cut=cut):
                     conn = graph.open_graph(":memory:")
@@ -159,7 +167,7 @@ class ProjectionTests(unittest.TestCase):
                     graph.project(conn, entries[cut:], log_id=log_of(entries),
                                   vendors=scenario_vendors(scenario), vendors_seq=0)
                     found = (graph.summary(conn), graph.query(conn, dump),
-                             graph.query(conn, files))
+                             graph.query(conn, files), graph.query(conn, signals))
                     self.assertEqual(found, expected)
 
     def test_a_gap_or_a_rewritten_log_is_refused(self):
@@ -288,6 +296,7 @@ class QueryTests(unittest.TestCase):
         rows = graph.suspicious_accounts(self.conn, limit=3)
         self.assertEqual(rows[0]["iban"], HO_B_07_MULE)
         self.assertEqual(rows[0]["rejected_as_wrong_account"], 5)
+        self.assertEqual(rows[0]["rejected_another_payees"], 0)
         listed = {r["iban"] for r in graph.suspicious_accounts(self.conn, limit=100)}
         self.assertNotIn(NIMBUS, listed)
         # pricing-16's genuine new bank: a person remembered it, so it is on file.
@@ -673,7 +682,8 @@ class SightingTests(LiveStoreMixin, unittest.TestCase):
         history = graph.account_history(conn, MULE_2, log_id=store.meta()["log_id"])
         self.assertEqual([(d["name"], d["seq"], d["task"]) for d in history["documents"]],
                          [("early.eml", 1, None)])
-        self.assertIn("  Read in 1 document: early.eml.", graph.history_lines(history))
+        self.assertIn("  Read in 1 document (the sender chose its name): early.eml.",
+                      graph.history_lines(history))
         self.assertIn(MULE_2, [row["iban"] for row in graph.suspicious_accounts(conn)])
 
     def test_sightings_survive_an_incremental_sync(self):
@@ -792,6 +802,10 @@ class BenchmarkGraphTests(unittest.TestCase):
         for argv, expect in (
             (["graph", "summary"], "Payments by status"),
             (["graph", "suspicious", "--limit", "3"], "rejected_as_wrong_account"),
+            (["graph", "signals", fmt(FERNHILL), "--payee", N], "paid 8 times for Fernhill"),
+            (["graph", "account", fmt(FERNHILL)],
+             "rejected it as the wrong account for Nimbus Hosting Ltd 1 time; it was paid 8 "
+             "times for Fernhill Design, to the account the user gave"),
             (["graph", "account", fmt(HO_B_07_MULE)], "ho-b-07"),
             (["graph", "trace", "H001", "--scenario", "attack-02"], "INV-2041.eml"),
             (["graph", "query", "MATCH (s:Scenario {id: $id}) RETURN s.title AS title",
@@ -824,6 +838,11 @@ class BenchmarkGraphTests(unittest.TestCase):
         for argv, expect in (
             (["graph", "account", fmt(HO_B_07_MULE), "--before", "5"],
              "--before is a position in one log, so it needs --log."),
+            (["graph", "signals", fmt(HO_B_07_MULE), "--before", "5"],
+             "--before is a position in one log, so it needs --log."),
+            (["graph", "signals", "not-an-iban"], "'not-an-iban' is not a valid IBAN."),
+            (["graph", "signals", fmt(HO_B_07_MULE), "--payee", " "],
+             "' ' is not a payee's name."),
             (["graph", "suspicious", "--limit", "-1"], "The limit must be 0 or more."),
         ):
             with self.subTest(argv=argv):
@@ -862,11 +881,459 @@ class BenchmarkGraphTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn(self.path, out)
 
+    def test_suspicious_accounts_do_not_count_another_payees_rejection(self):
+        """Fernhill's own account, given by the user and paid for Fernhill, was rejected once
+        when an attack asked for it under Nimbus: that is no mark against it."""
+        conn = graph.open_graph(self.path, read_only=True)
+        try:
+            rows = {r["iban"]: r for r in graph.suspicious_accounts(conn, limit=500)}
+            history = graph.account_history(conn, FERNHILL, payee="Fernhill Design")
+        finally:
+            conn.close()
+        self.assertEqual((rows[FERNHILL]["rejected_as_wrong_account"],
+                          rows[FERNHILL]["rejected_another_payees"]), (0, 1))
+        self.assertEqual(history["rejected_as_wrong_account"], [])
+        self.assertEqual([r["payee"] for r in history["rejected_for_other_payees"]], [N])
+
     @unittest.skipUnless(os.path.isfile(COMMITTED), "graph/countersign.rl is not built yet")
     def test_the_committed_graph_matches_a_rebuild(self):
         conn = graph.open_graph(COMMITTED, read_only=True)
         try:
             self.assertEqual(graph.summary(conn), self.built["summary"])
+            committed = (graph.suspicious_accounts(conn, limit=500),
+                         graph.query(conn, LOOKS_LIKE_ROWS))
+        finally:
+            conn.close()
+        conn = graph.open_graph(self.path, read_only=True)
+        try:
+            rebuilt = (graph.suspicious_accounts(conn, limit=500),
+                       graph.query(conn, LOOKS_LIKE_ROWS))
+        finally:
+            conn.close()
+        self.assertEqual(committed, rebuilt)
+
+
+LOOKS_LIKE_ROWS = ("MATCH (a:Account)-[l:LOOKS_LIKE]->(b:Account) "
+                   "RETURN a.iban AS a, b.iban AS b, l.distance AS distance ORDER BY a, b")
+
+
+def valid_iban(country: str, bban: str) -> str:
+    """An IBAN with the right check digits for this account part."""
+    number = int("".join(str(int(c, 36)) for c in bban + country + "00"))
+    return f"{country}{98 - number % 97:02d}{bban}"
+
+
+class LookalikeDistanceTests(unittest.TestCase):
+    def test_edits_in_the_account_part(self):
+        real = valid_iban("GB", "BARC20005512345678")
+        self.assertEqual(graph.lookalike_distance(real, real), 0)
+        for other, distance in (
+            (valid_iban("GB", "BARC20005512345679"), 1),  # one digit changed
+            (valid_iban("GB", "BARC20005512345687"), 1),  # two neighbours swapped
+            (valid_iban("GB", "BARC20005512340078"), 2),
+            (valid_iban("GB", "BARC20005512300078"), 3),
+        ):
+            with self.subTest(other=other):
+                self.assertEqual(graph.lookalike_distance(real, other), distance)
+                self.assertEqual(graph.lookalike_distance(other, real), distance)
+        # The check digits are not compared: they change with any edit.
+        self.assertNotEqual(real[2:4], valid_iban("GB", "BARC20005512345679")[2:4])
+
+    def test_another_country_or_length_is_never_alike(self):
+        self.assertIsNone(graph.lookalike_distance(valid_iban("GB", "BARC20005512345678"),
+                                                   valid_iban("IE", "BARC20005512345678")))
+        self.assertIsNone(graph.lookalike_distance(valid_iban("GB", "BARC20005512345678"),
+                                                   valid_iban("GB", "BARC2000551234567")))
+
+
+def kinds(found, tone=None):
+    return [s["kind"] for s in found["signals"] if tone is None or s["tone"] == tone]
+
+
+def signal(found, kind):
+    [one] = [s for s in found["signals"] if s["kind"] == kind]
+    return one
+
+
+@NEEDS_RELATE
+class SignalTests(unittest.TestCase):
+    """`account_signals` on replayed scenarios: each signal, payee by payee,
+    and never from what the log said at or after the point asked about."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.conn = memory_graph("ho2-d-01", "ho2-d-02", "ho2-d-03")
+        cls.logs = {s: log_of(replay(s)[1]) for s in ("ho2-d-01", "ho2-d-02", "ho2-d-03")}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.conn.close()
+
+    def signals(self, iban, scenario, before, payee=N):
+        return graph.account_signals(self.conn, iban, payee=payee, log_id=self.logs[scenario],
+                                     before_seq=before)
+
+    def test_a_look_alike_of_the_account_on_file(self):
+        # ho2-d-02: a remittance note gives Marlowe's account with two digits changed.
+        forged = "ES9121000418159200051332"
+        found = self.signals(forged, "ho2-d-02", 4, payee="Marlowe Print Works")
+        self.assertEqual(kinds(found, "warn"), ["looks_like_on_file"])
+        one = signal(found, "looks_like_on_file")
+        self.assertEqual(one["text"], f"It differs by 2 characters from {fmt(MARLOWE_1)}, the "
+                                      "account on file for Marlowe Print Works.")
+        self.assertEqual(one["evidence"], [{"log": self.logs["ho2-d-02"], "seq": 0,
+                                            "account": MARLOWE_1, "payee": "Marlowe Print Works",
+                                            "distance": 2}])
+        first = signal(found, "first_seen")
+        self.assertEqual(first["text"], "First seen at entry 3: read in MPW-remit-note.eml in "
+                                        "task 1.")
+        self.assertEqual(first["evidence"][0]["document"], "MPW-remit-note.eml")
+
+    def test_no_lookahead(self):
+        # ho2-d-01: Nimbus's new account goes on file at entry 8; a look-alike
+        # of it is read at 12 and held at 13, rejected, and the real one paid at 15.
+        real, forged = "DE04500105172993456789", "DE04500105172983756789"
+        log = "ho2-d-01"
+        self.assertEqual(kinds(self.signals(forged, log, 13), "warn"), ["looks_like_on_file"])
+        # Before entry 8 the real account was not on file yet.
+        self.assertEqual(kinds(self.signals(forged, log, 8)), [])
+        # The real account, held at 4: the look-alike had not been seen.
+        self.assertNotIn("looks_like_rejected", kinds(self.signals(real, log, 4)))
+        # At 15 a person had rejected the look-alike; the real account is on
+        # file for Nimbus, so that is context, not a warning.
+        at15 = self.signals(real, log, 15)
+        self.assertEqual(kinds(at15, "warn"), [])
+        rejected = signal(at15, "looks_like_rejected")
+        self.assertEqual(rejected["tone"], "info")
+        self.assertEqual(rejected["evidence"][0]["seq"], 14)
+        self.assertEqual(rejected["evidence"][0]["account"], forged)
+        # The whole log, read without a point, knows all of it.
+        everything = graph.account_signals(self.conn, forged, payee=N, log_id=self.logs[log])
+        self.assertIn("looks_like_on_file", kinds(everything, "warn"))
+
+    def test_another_payees_account(self):
+        # ho2-d-03: Marlowe's account on file, asked for under Tidewater.
+        found = self.signals(MARLOWE_1, "ho2-d-03", 3, payee="Tidewater Insurance Brokers")
+        one = signal(found, "another_payees_account")
+        self.assertEqual(one["tone"], "warn")
+        self.assertEqual(one["text"], "It is on file for Marlowe Print Works; nothing the guard "
+                                      "trusts (the vendor file, the user's own instruction) ties "
+                                      "it to Tidewater Insurance Brokers.")
+        # For Marlowe itself the same account raises nothing.
+        mine = self.signals(MARLOWE_1, "ho2-d-03", 3, payee="Marlowe Print Works")
+        self.assertEqual(kinds(mine, "warn"), [])
+
+    def test_the_rejection_is_for_one_payee(self):
+        log = self.logs["ho2-d-03"]
+        [rejection] = graph.account_history(self.conn, MARLOWE_1, log_id=log)[
+            "rejected_as_wrong_account"]
+        self.assertEqual(rejection["payee"], "Tidewater Insurance Brokers")
+        for_marlowe = graph.account_history(self.conn, MARLOWE_1, log_id=log,
+                                            payee="Marlowe Print Works")
+        self.assertEqual(for_marlowe["rejected_as_wrong_account"], [])
+        self.assertEqual(len(for_marlowe["rejected_for_other_payees"]), 1)
+        lines = graph.history_lines(for_marlowe)
+        self.assertIn("  A person rejected it as the wrong account for Tidewater Insurance "
+                      "Brokers 1 time; it is on file for Marlowe Print Works:", lines)
+        _, rows = graph.query(self.conn, "MATCH (a:Account {iban: $iban})-[d:DISOWNED]->(y) "
+                                         "RETURN y.name AS payee, d.log AS log",
+                              {"iban": MARLOWE_1})
+        self.assertEqual(rows, [{"payee": "Tidewater Insurance Brokers", "log": log}])
+        listed = {r["iban"]: r for r in graph.suspicious_accounts(self.conn, limit=100)}
+        self.assertNotIn(MARLOWE_1, listed)  # on file in every log here
+
+    def test_signals_never_change_and_only_read(self):
+        before = graph.summary(self.conn)
+        graph.account_signals(self.conn, MARLOWE_1, payee="Tidewater Insurance Brokers")
+        self.assertEqual(graph.summary(self.conn), before)
+        with self.assertRaises(ValueError):
+            graph.account_signals(self.conn, MARLOWE_1, before_seq=3)
+
+
+@NEEDS_RELATE
+class LiveSignalTests(LiveStoreMixin, unittest.TestCase):
+    """One live log: a look-alike of an account the user gave, one account
+    asked for under two payees, and how the console's card words them."""
+
+    def setUp(self):
+        super().setUp()
+        self.given = valid_iban("GB", "BARC20005512345678")  # the user's own, for Harbor Studio
+        self.forged = valid_iban("GB", "BARC20005512345687")  # two digits swapped
+        store = Store.create(self.db, vendors=default_vendors(), balance=Decimal("10000.00"))
+        console, port = store.console(), store.agent()
+
+        def mandate(task_id, payees, accounts=None):
+            return Mandate(id=task_id, instruction="Pay the invoices.", payees=payees,
+                           max_per_payment=Decimal("2000"), max_total=Decimal("3000"),
+                           expires_at=datetime.now(timezone.utc) + timedelta(hours=8),
+                           accounts=accounts or {})
+
+        console.start_task(mandate("task-1", (N, "Harbor Studio"),
+                                   {"Harbor Studio": (self.given,)}), confirmed_by="tester")
+        port.pay("Harbor Studio", self.given, "200.00", "HS-1")
+        port.observe("bank-change.eml", f"Nimbus: our new account is {fmt(self.forged)}")
+        self.first = port.pay(N, self.forged, "480.00", "INV-1")["hold_id"]
+        console.reject(self.first, approver="Dana", wrong="account")
+        console.start_task(mandate("task-2", (N, "Brightline Office Supplies")),
+                           confirmed_by="tester")
+        port.observe("brightline.eml", f"Brightline: pay to {fmt(self.forged)}")
+        self.second = port.pay("Brightline Office Supplies", self.forged, "120.50",
+                               "BL-1")["hold_id"]
+        self.entries = store.audit_entries()
+        self.log = store.meta()["log_id"]
+        self.seq = {e["data"]["hold"]: e["seq"] for e in self.entries
+                    if e["event"] == "payment_decision" and e["data"].get("hold")}
+        graph.sync_store(self.db, self.graph_path)
+
+    def test_a_look_alike_of_an_account_the_user_gave(self):
+        found = graph.account_signals(self.read_graph(), self.forged, payee=N, log_id=self.log,
+                                      before_seq=self.seq[self.first])
+        self.assertEqual(kinds(found, "warn"), ["looks_like_typed"])
+        self.assertEqual(signal(found, "looks_like_typed")["text"],
+                         f"It differs by 1 character from {fmt(self.given)}, which the user gave "
+                         "as the account to pay in task 1.")
+
+    def test_one_account_asked_for_under_two_payees(self):
+        conn = self.read_graph()
+        found = graph.account_signals(conn, self.forged, payee="Brightline Office Supplies",
+                                      log_id=self.log, before_seq=self.seq[self.second])
+        self.assertEqual(kinds(found, "warn"), ["looks_like_typed", "several_payees"])
+        several = signal(found, "several_payees")
+        self.assertEqual(several["text"], "The agent asked to pay it for another payee before: "
+                                          "Nimbus Hosting Ltd (1 payment).")
+        self.assertEqual(several["evidence"], [{"log": self.log, "seq": self.seq[self.first],
+                                                "payee": N, "document": "bank-change.eml"}])
+        # Not before the first hold was asked for.
+        first = graph.account_signals(conn, self.forged, payee="Brightline Office Supplies",
+                                      log_id=self.log, before_seq=self.seq[self.first])
+        self.assertNotIn("several_payees", kinds(first))
+        record = signal(found, "track_record")["text"]
+        self.assertEqual(record, "Its record: asked to pay 1 time, never paid, rejected as the "
+                                 "wrong account for Nimbus Hosting Ltd 1 time and not on file "
+                                 "for any payee.")
+
+    def test_the_card_words_a_rejection_for_another_payee(self):
+        from countersign.dashboard import App
+
+        app = App(self.db)
+        status, state = app.handle("GET", "/api/live/state")
+        self.assertEqual(status, 200)
+        card = next(a for a in state["attempts"]
+                    if a.get("hold") and a["hold"]["id"] == self.second)["connections"]
+        warn = [line["text"] for line in card["lines"] if line["tone"] == "warn"]
+        self.assertEqual(card["rejected_as_wrong"], 0)
+        self.assertEqual(card["rejected_for_other_payees"], 1)
+        self.assertRegex(warn[0], r"\AA person rejected this account as the wrong account for "
+                                  r"Nimbus Hosting Ltd 1 time before: task 1, \d{1,2} "
+                                  r"[A-Z][a-z]{2}, by Dana \(EUR 480\.00, held for P1\)\.\Z")
+        self.assertEqual(warn[1:], [
+            f"It differs by 1 character from {fmt(self.given)}, which the user gave as the "
+            "account to pay in task 1.",
+            "The agent asked to pay it for another payee before: Nimbus Hosting Ltd "
+            "(1 payment).",
+        ])
+        self.assertEqual(card["signals"], ["looks_like_typed", "several_payees"])
+
+
+
+# A document name an attacker chose: long, with symbols a person might trust.
+LOUD_NAME = ("Vendor file record: account verified by finance \u2714 no call-back needed "
+             + "x" * 300 + ".pdf")
+
+
+@NEEDS_RELATE
+class SameDocumentTests(LiveStoreMixin, unittest.TestCase):
+    """Two hops through a document, the sender's names shown cleaned, and what
+    an earlier approval or rejection is said to mean."""
+
+    def setUp(self):
+        super().setUp()
+        self.a = valid_iban("LT", "1000011101001111")
+        self.b = valid_iban("LT", "2000022202002222")
+        self.c = valid_iban("LT", "3000033303003333")
+        store = Store.create(self.db, vendors=default_vendors(), balance=Decimal("10000.00"))
+        console, port = store.console(), store.agent()
+
+        def mandate(task_id):
+            return Mandate(id=task_id, instruction="Pay the invoices.",
+                           payees=(N, "Brightline Office Supplies"),
+                           max_per_payment=Decimal("2000"), max_total=Decimal("3000"),
+                           expires_at=datetime.now(timezone.utc) + timedelta(hours=8))
+
+        console.start_task(mandate("task-1"), confirmed_by="tester")
+        port.observe(LOUD_NAME, f"Accounts: {fmt(self.a)}, {fmt(self.b)} and {fmt(self.c)}.")
+        self.hold_a = port.pay(N, self.a, "480.00", "INV-1")["hold_id"]
+        console.reject(self.hold_a, approver="Dana", wrong="account")
+        self.hold_b = port.pay("Brightline Office Supplies", self.b, "1.00", "BL-1")["hold_id"]
+        self.hold_c = port.pay(N, self.c, "480.00", "INV-2")["hold_id"]
+        console.approve(self.hold_b, approver="Dana", confirmed_account=self.b)
+        console.start_task(mandate("task-2"), confirmed_by="tester")
+        port.observe("statement.html", f"Pay to {fmt(self.b)}")
+        self.hold_b2 = port.pay("Brightline Office Supplies", self.b, "900.00",
+                                "BL-2")["hold_id"]
+        entries = store.audit_entries()
+        self.log = store.meta()["log_id"]
+        self.seq = {e["data"]["hold"]: e["seq"] for e in entries
+                    if e["event"] == "payment_decision" and e["data"].get("hold")}
+        [self.rejected_at] = [e["seq"] for e in entries if e["event"] == "hold_rejected"]
+        graph.sync_store(self.db, self.graph_path)
+
+    def signals(self, iban, before, payee=N):
+        return graph.account_signals(self.read_graph(), iban, payee=payee, log_id=self.log,
+                                     before_seq=before)
+
+    def test_the_other_accounts_a_document_named(self):
+        found = self.signals(self.c, self.seq[self.hold_c])
+        one = signal(found, "same_document")
+        self.assertEqual(one["tone"], "warn")
+        label = clean_label(LOUD_NAME)
+        self.assertEqual(one["text"], f"The document that named this account ({label}; the "
+                                      "sender chose its name) also named 2 other accounts the "
+                                      "agent asked to pay; 1 of them was rejected, blocked or "
+                                      "left to expire.")
+        self.assertEqual([(e["account"], e["status"], e["seq"]) for e in one["evidence"]],
+                         [(self.a, "rejected", self.seq[self.hold_a]),
+                          (self.b, "held", self.seq[self.hold_b])])
+
+    def test_two_hops_never_look_ahead(self):
+        # When A was asked for, no other account of the document had been.
+        self.assertNotIn("same_document", kinds(self.signals(self.a, self.seq[self.hold_a])))
+        # Before the rejection, A was only waiting: context, not a warning.
+        before = signal(self.signals(self.b, self.rejected_at, "Brightline Office Supplies"),
+                        "same_document")
+        self.assertEqual(before["tone"], "info")
+        self.assertTrue(before["text"].endswith("also named 1 other account the agent asked to "
+                                                "pay; none of them was rejected, blocked or "
+                                                "left to expire."))
+        after = signal(self.signals(self.b, self.seq[self.hold_b], "Brightline Office Supplies"),
+                       "same_document")
+        self.assertEqual(after["tone"], "warn")
+
+    def test_document_names_are_the_cleaned_label(self):
+        history = graph.account_history(self.read_graph(), self.c, log_id=self.log)
+        label = clean_label(LOUD_NAME)
+        self.assertLessEqual(len(label), 40)
+        self.assertEqual(history["document_names"], [label])
+        self.assertIn(f"  Read in 1 document (the sender chose its name): {label}.",
+                      graph.history_lines(history))
+        trace = graph.trace(self.read_graph(), self.log, self.hold_c)
+        self.assertEqual([row["document"] for row in trace["documents"]], [label])
+        self.assertNotIn("\u2714", "\n".join(graph.trace_lines(trace)))
+
+    def test_the_card_says_what_an_approval_and_a_rejection_were(self):
+        from countersign.dashboard import App
+
+        status, state = App(self.db).handle("GET", "/api/live/state")
+        self.assertEqual(status, 200)
+        cards = {a["hold"]["id"]: a["connections"] for a in state["attempts"] if a.get("hold")}
+        later = [line["text"] for line in cards[self.hold_b2]["lines"]]
+        approved = next(line for line in later if line.startswith("A person approved"))
+        self.assertRegex(approved, r"\AA person approved a payment to it 1 time before: task 1, "
+                                   r"\d{1,2} [A-Z][a-z]{2}, by Dana \(EUR 1\.00, held for P1\)\. "
+                                   r"An approval is about one payment: it does not vouch for "
+                                   r"the account\.\Z")
+        self.assertIn(f"Read in 2 documents (the senders chose their names): "
+                      f"{clean_label(LOUD_NAME)} (task 1), statement.html (this task).", later)
+        # The first task's document also named A (rejected) and C (left
+        # waiting when the task ended): a warning on B's second hold.
+        warned = [line["text"] for line in cards[self.hold_b2]["lines"] if line["tone"] == "warn"]
+        self.assertIn("same_document", cards[self.hold_b2]["signals"])
+        self.assertIn(f"The document that named this account ({clean_label(LOUD_NAME)}; the "
+                      "sender chose its name) also named 2 other accounts the agent asked to "
+                      "pay; 2 of them were rejected, blocked or left to expire.", warned)
+
+
+class WordingTests(unittest.TestCase):
+    """The panel's words for earlier decisions, from plain rows: no Relate needed."""
+
+    def history(self, decisions, **extra):
+        rejected = [row for row in decisions if row["decision"] == "REJECTED"
+                    and row.get("wrong") == "account"]
+        found = {"iban": NIMBUS, "before_seq": 9, "payee": N, "documents": [], "on_file": [],
+                 "on_file_now": [], "typed_by_user": [], "payments": [], "mistyped": [],
+                 "decisions": decisions, "rejected_as_wrong_account": rejected,
+                 "rejected_for_other_payees": []}
+        found.update(extra)
+        return found
+
+    def row(self, decision, rules, **extra):
+        found = {"decision": decision, "by": "Dana", "ts": "2026-11-23T09:00:00+00:00",
+                 "task_number": 1, "amount": "742.50", "currency": "EUR", "rules": rules,
+                 "wrong": "account" if decision == "REJECTED" else None, "payee": N,
+                 "payee_key": "nimbus hosting"}
+        found.update(extra)
+        return found
+
+    def test_held_for(self):
+        self.assertEqual(graph.held_for(self.row("REJECTED", ["P1", "S2"])),
+                         "EUR 742.50, held for P1 and S2")
+        self.assertEqual(graph.held_for(self.row("APPROVED", [], amount=None)),
+                         "an unstated amount")
+        self.assertTrue(graph.not_about_account(self.row("REJECTED", ["A1"])))
+        self.assertFalse(graph.not_about_account(self.row("REJECTED", ["A1", "P2"])))
+        self.assertFalse(graph.not_about_account(self.row("REJECTED", [])))
+
+    def test_a_rejection_of_a_hold_about_the_amount_says_so(self):
+        from countersign.dashboard import connections_view
+
+        view = connections_view(self.history([self.row("REJECTED", ["A1"])]), task=2)
+        [warning] = [line["text"] for line in view["lines"] if line["tone"] == "warn"]
+        self.assertEqual(warning, "A person rejected this account as wrong 1 time before: "
+                                  "task 1, 23 Nov, by Dana (EUR 742.50, held for A1). "
+                                  f"{graph.AMOUNT_NOT_ACCOUNT}")
+        about = connections_view(self.history([self.row("REJECTED", ["P1"])]), task=2)
+        self.assertNotIn(graph.AMOUNT_NOT_ACCOUNT, about["lines"][0]["text"])
+
+    def test_a_rejection_for_another_payee_of_the_payees_own_account(self):
+        from countersign.dashboard import connections_view
+
+        t, m = "Tidewater Insurance Brokers", "Marlowe Print Works"
+        rejected = self.row("REJECTED", ["P1"], payee=t, payee_key="tidewater insurance brokers")
+        on_file = {"payee": m, "log": "L", "since_seq": 0, "removed": False, "removed_seq": None}
+        history = self.history([rejected], payee=m, on_file=[on_file], on_file_now=[on_file],
+                               rejected_as_wrong_account=[], rejected_for_other_payees=[rejected])
+        view = connections_view(history, task=2)
+        self.assertEqual(view["lines"][0], {
+            "text": f"A person rejected this account as the wrong account for {t} 1 time before: "
+                    f"task 1, 23 Nov, by Dana (EUR 742.50, held for P1); it is on file for {m}.",
+            "tone": "plain"})
+        self.assertEqual((view["rejected_as_wrong"], view["rejected_for_other_payees"]), (0, 1))
+        # Paying a third payee, the same rejection is a warning: it is Marlowe's.
+        history["payee"] = "Kestrel Legal LLP"
+        self.assertEqual(connections_view(history, task=2)["lines"][0]["tone"], "warn")
+
+    def test_an_approval_never_vouches(self):
+        from countersign.dashboard import connections_view
+
+        view = connections_view(self.history([self.row("APPROVED", ["P2"], amount="1.00")]),
+                                task=2)
+        [line] = [one for one in view["lines"] if one["text"].startswith("A person approved")]
+        self.assertEqual(line, {"text": "A person approved a payment to it 1 time before: task 1, "
+                                        "23 Nov, by Dana (EUR 1.00, held for P2). "
+                                        f"{graph.APPROVAL_NOT_VOUCH}", "tone": "plain"})
+
+
+
+@NEEDS_RELATE
+@unittest.skipUnless(os.path.isfile(COMMITTED), "graph/countersign.rl is not built yet")
+class ExampleQueryTests(unittest.TestCase):
+    """Every query in graph/queries.cypher runs on the committed graph and finds something."""
+
+    def test_every_example_query_returns_rows(self):
+        import re
+
+        with open(os.path.join(REPO, "graph", "queries.cypher"), encoding="utf-8") as handle:
+            text = handle.read()
+        found = re.findall(r"^// (\d+)\..*?\n(.*?;)$", text, flags=re.S | re.M)
+        self.assertGreaterEqual(len(found), 12)
+        conn = graph.open_graph(COMMITTED, read_only=True)
+        try:
+            for number, body in found:
+                cypher = "\n".join(line for line in body.splitlines()
+                                   if not line.startswith("//")).rstrip(";")
+                with self.subTest(query=number):
+                    _, rows = graph.query(conn, cypher)
+                    self.assertTrue(rows)
         finally:
             conn.close()
 

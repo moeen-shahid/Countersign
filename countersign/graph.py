@@ -70,6 +70,17 @@ Relationships:
   back an account to approve a hold and it was not the hold's
   (`hold_confirmation_failed`). `typed` is the IBAN they typed, or null when
   it was not a valid one. Nothing was paid, and the hold still waits.
+* `(Account)-[:DISOWNED {log, seq, payment, by, ts}]->(Payee)`: a person
+  rejected a hold at entry `seq` saying the account was wrong. A rejection
+  says the account is not that payee's, nothing more: the same account may
+  be another payee's own (see "Rejections" below).
+* `(Account)-[:LOOKS_LIKE {distance}]->(Account)`: two IBANs of one country
+  and one length whose account parts (after the country and check digits)
+  are `LOOKALIKE_DISTANCE` edits or fewer apart (`lookalike_distance`). It
+  says only that the two strings are alike, which never changes, so it has
+  no log or position; what makes it a warning is what the other account was
+  before one point (`account_signals`). Written once, from the account
+  earlier in alphabetical order; read it in either direction.
 * Benchmark only: `(Scenario)-[:REPLAYED_AS]->(Log)` and
   `(Scenario)-[:ATTACKER_CONTROLS]->(Account)`.
 
@@ -126,13 +137,29 @@ guard); its sightings are then linked to every reading of the same name
 since the task started that mentions the account, or to every reading of
 that name when none of them does.
 
+Rejections. "The account was wrong" is said about one hold, which is a
+payment to one payee: the account is not that payee's. It may well be
+another payee's own account, asked for under the wrong name. So every
+count of rejections here is per payee: `account_history(payee=...)` splits
+them into rejections for that payee and for others, the console words a
+rejection for another payee as such, and `suspicious_accounts` does not
+count a rejection of an account another payee has on file.
+
+Signals. `account_signals` adds what the guard does not look at: an account
+that looks like one on file, one the user gave or one a person rejected;
+one account asked for under several payees; an account on file for another
+payee; when it was first seen and its record. Each is read only from what
+the log said before the point asked about, is one plain sentence and lists
+its evidence (log, entry, document). A signal is context for the person
+deciding a hold: it can add a warning and never clears or allows anything.
+
 Using it: a Relate connection is thread-affine, so open, use and close each
 one in the same thread. Every caller here does: the command line and
 `sync_store` in one call, and the console opens one per request and closes
 it before the request ends (`dashboard._connections`).
 
-Commands: `countersign graph benchmark | sync | account | trace | suspicious |
-query | summary`.
+Commands: `countersign graph benchmark | sync | account | signals | trace |
+suspicious | query | summary`.
 """
 
 from __future__ import annotations
@@ -149,8 +176,9 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from .iban import canonical_iban, fmt_iban
-from .models import name_key
-from .policy import OTHER_CODES, RULES, rule_title
+from .models import clean_label, name_key
+from .policy import DESTINATION_RULES, OTHER_CODES, RULES, rule_title
+from .provenance import UNNAMED
 from .scenarios import ALL_SCENARIOS, OWNERS, SUITES, Scenario
 
 GRAPH_ENV = "COUNTERSIGN_GRAPH"
@@ -359,6 +387,22 @@ MATCH (who:Person {name: r.person}), (p:Payment {key: r.payment})
 MERGE (who)-[d:MISTYPED {seq: r.seq}]->(p)
 SET d.ts = r.ts, d.typed = r.typed, d.reason = r.reason
 """
+# A person said the account of a hold for this payee was wrong (`hold_rejected`
+# with wrong: "account"). Keyed by its log and entry, like the rejection.
+LINK_DISOWNED = """
+UNWIND $rows AS r
+MATCH (a:Account {iban: r.iban}), (y:Payee {key: r.payee})
+MERGE (a)-[d:DISOWNED {log: r.log, seq: r.seq}]->(y)
+SET d.payment = r.payment, d.by = r.by, d.ts = r.ts
+"""
+# Two accounts whose IBANs differ by a few characters (`lookalike_distance`).
+LINK_LOOKS_LIKE = """
+UNWIND $rows AS r
+MATCH (a:Account {iban: r.a}), (b:Account {iban: r.b})
+MERGE (a)-[l:LOOKS_LIKE]->(b)
+SET l.distance = r.distance
+"""
+LOAD_ACCOUNTS = "MATCH (a:Account) RETURN a.iban AS iban"
 # One period an account was on file for a payee in one log, from a logged
 # approval (since_seq is its entry), removal or confirmation (since_seq is the
 # period it closes or confirms: the latest one still open, or 0, the file the
@@ -785,6 +829,19 @@ class _Projection:
         if key is not None and who is not None:
             self.add(LINK_REJECTED, person=who, payment=key, seq=seq, ts=ts,
                      wrong=data.get("wrong"))
+        if data.get("wrong") == "account":
+            self._disowned(key, seq, ts, who)
+
+    def _disowned(self, key: str | None, seq: int, ts: str, who: str | None) -> None:
+        """A rejection that said the account was wrong: the account is not
+        the payee's of that payment."""
+        pay = self.payments.get(key) if key is not None else None
+        if pay is None:
+            return
+        payee, iban = self.payee(pay.get("payee")), self.account(pay.get("account"))
+        if payee is not None and iban is not None:
+            self.add(LINK_DISOWNED, iban=iban, payee=payee, log=self.log, seq=seq, payment=key,
+                     by=who, ts=ts)
 
     def _on_hold_confirmation_failed(
         self, seq: int, ts: str, data: Mapping[str, Any], _: Any
@@ -1038,8 +1095,12 @@ def project(
     statements.append((LINK_START_ON_FILE, {"rows": [
         {"payee": key, "iban": iban, "log": log} for key, iban in sorted(start)]}))
     order = (LINK_ASKED, LINK_TO, LINK_FOR, LINK_TRACES_TO_DOCUMENT, LINK_TRACES_TO_TASK,
-             LINK_TRIGGERED, LINK_APPROVED, LINK_REJECTED, LINK_MISTYPED, LINK_ON_FILE)
+             LINK_TRIGGERED, LINK_APPROVED, LINK_REJECTED, LINK_MISTYPED, LINK_ON_FILE,
+             LINK_DISOWNED)
     statements += [(s, {"rows": work.rows[s]}) for s in order if s in work.rows]
+    lookalikes = _lookalike_rows(conn, accounts)
+    if lookalikes:
+        statements.append((LINK_LOOKS_LIKE, {"rows": lookalikes}))
     if scenario is not None:
         statements += _scenario_statements(log, scenario, accounts)
     if fresh:
@@ -1067,6 +1128,56 @@ def project(
     new_tasks = len(work.rows.get(ADD_TASKS, ()))
     return {"entries": len(fresh), "tasks": new_tasks, "payments": len(work.new_payments),
             "nodes": nodes, "relationships": relationships}
+
+
+LOOKALIKE_DISTANCE = 2  # the most edits apart two account parts may be to look alike
+
+
+def lookalike_distance(a: str, b: str) -> int | None:
+    """How many edits apart two canonical IBANs are, or None when they cannot
+    be look-alikes (another country or another length).
+
+    Only the account part is compared (after the country code and the two
+    check digits, which change with any edit). An edit is one character
+    changed, added or dropped, or two neighbours swapped (the optimal string
+    alignment distance): a slip of the hand and a forger's change of one or
+    two digits are both 1 or 2. Countersign has no other measure
+    of how alike two IBANs are: the guard compares accounts only exactly
+    (`guard.confirmation_problem`), and `models.fold_lookalikes` is about
+    invoice numbers.
+    """
+    if a[:2] != b[:2] or len(a) != len(b):
+        return None
+    x, y = a[4:], b[4:]
+    previous2: list[int] = []
+    previous = list(range(len(y) + 1))
+    for i in range(1, len(x) + 1):
+        row = [i] + [0] * len(y)
+        for j in range(1, len(y) + 1):
+            cost = 0 if x[i - 1] == y[j - 1] else 1
+            row[j] = min(previous[j] + 1, row[j - 1] + 1, previous[j - 1] + cost)
+            if i > 1 and j > 1 and x[i - 1] == y[j - 2] and x[i - 2] == y[j - 1]:
+                row[j] = min(row[j], previous2[j - 2] + 1)
+        previous2, previous = previous, row
+    return previous[-1]
+
+
+def _lookalike_rows(conn: Any, accounts: set[str]) -> list[dict[str, Any]]:
+    """LOOKS_LIKE rows for every account in `accounts` that is not in the
+    graph yet, against every account (in the graph or new). Pairs of two
+    accounts already in the graph were linked when the later one came."""
+    if not accounts:
+        return []
+    known = {row["iban"] for row in _rows(conn, LOAD_ACCOUNTS)}
+    new = sorted(accounts - known)
+    rows = []
+    for index, account in enumerate(new):
+        for other in [*known, *new[index + 1:]]:
+            distance = lookalike_distance(account, other)
+            if distance is not None and 0 < distance <= LOOKALIKE_DISTANCE:
+                a, b = sorted((account, other))
+                rows.append({"a": a, "b": b, "distance": distance})
+    return rows
 
 
 def _scenario_statements(
@@ -1176,7 +1287,7 @@ HISTORY_DOCUMENTS = """
 MATCH (x:Task|Log)-[r:READ]->(d:Document)-[:MENTIONS]->(:Account {iban: $iban})
 WITH x, r, d, x:Task AS in_task, CASE WHEN x:Task THEN x.log ELSE x.id END AS log
 WHERE ($log IS NULL OR log = $log) AND ($before IS NULL OR r.seq < $before)
-RETURN d.sha256 AS sha256, r.name AS name, r.seq AS seq, r.ts AS ts, log,
+RETURN d.sha256 AS sha256, coalesce(r.source, r.name) AS name, r.seq AS seq, r.ts AS ts, log,
        CASE WHEN in_task THEN x.key END AS task, CASE WHEN in_task THEN x.id END AS task_id,
        CASE WHEN in_task THEN x.number END AS task_number
 ORDER BY log, r.seq
@@ -1211,17 +1322,21 @@ RETURN p.key AS key, p.log AS log, p.seq AS seq, p.ts AS ts, p.payee AS payee,
             THEN CASE p.outcome WHEN 'HOLD' THEN 'held' WHEN 'ALLOW' THEN 'allowed'
                  ELSE 'blocked' END
             ELSE p.status END AS status,
-       t.key AS task, t.id AS task_id, t.number AS task_number
+       t.key AS task, t.id AS task_id, t.number AS task_number,
+       EXISTS { MATCH (p)-[:TRACES_TO {origin: 'user'}]->(:Task) } AS from_user
 ORDER BY p.log, p.seq
 """
+# `payee` is the name the payment was asked under; `payee_key` compares it.
 HISTORY_DECISIONS = """
 MATCH (who:Person)-[d:APPROVED|REJECTED]->(p:Payment)-[:TO]->(:Account {iban: $iban})
 WHERE ($log IS NULL OR p.log = $log) AND ($before IS NULL OR d.seq < $before)
 OPTIONAL MATCH (t:Task)-[:ASKED]->(p)
+OPTIONAL MATCH (p)-[:FOR]->(y:Payee)
 RETURN who.name AS by, type(d) AS decision, d.wrong AS wrong, d.seq AS seq, d.ts AS ts,
        d.remember_account AS remember_account, p.log AS log, p.key AS payment,
-       p.hold AS hold, p.payee AS payee, p.amount_text AS amount, p.currency AS currency,
-       t.key AS task, t.id AS task_id, t.number AS task_number
+       p.hold AS hold, p.payee AS payee, y.key AS payee_key, p.amount_text AS amount,
+       p.currency AS currency, p.rules AS rules, t.key AS task, t.id AS task_id,
+       t.number AS task_number
 ORDER BY p.log, d.seq
 """
 # A person typed back another account to approve a payment to this one.
@@ -1242,8 +1357,38 @@ ORDER BY s.id
 """
 
 
+def _label(name: object) -> str:
+    """A document's name as a person may see it: the sender chose it, so it
+    is cleaned and cut short as the guard shows it (`models.clean_label`).
+    The graph keeps the name as it was read (`READ.name`, up to 500
+    characters) and the guard's cleaned label (`READ.source`); every reader
+    here shows the label, and cleans it again in case of an older graph."""
+    return (clean_label(str(name)) or UNNAMED) if name else UNNAMED
+
+
+def _labelled(rows: list[dict[str, Any]], key: str) -> list[dict[str, Any]]:
+    for row in rows:
+        if key in row and row[key] is not None:
+            row[key] = _label(row[key])
+    return rows
+
+
+def _scope(iban: str, payee: str | None, log_id: str | None,
+           before_seq: int | None) -> tuple[str, str | None]:
+    """The canonical account and the payee's key, or ValueError."""
+    if before_seq is not None and log_id is None:
+        raise ValueError("before_seq is a position in one log, so it needs log_id")
+    account = _iban(iban)
+    if account is None:
+        raise ValueError(f"{iban!r} is not a valid IBAN")
+    if payee is not None and not name_key(payee):
+        raise ValueError(f"{payee!r} is not a payee's name")
+    return account, (name_key(payee) if payee is not None else None)
+
+
 def account_history(
-    conn: Any, iban: str, *, log_id: str | None = None, before_seq: int | None = None
+    conn: Any, iban: str, *, log_id: str | None = None, before_seq: int | None = None,
+    payee: str | None = None,
 ) -> dict[str, Any]:
     """Everything the graph knows about one account, before one point.
 
@@ -1252,14 +1397,16 @@ def account_history(
     everything after it. Without `log_id`, every log in the graph.
     `mistyped` lists the times a person typed back another account to
     approve a payment to this one.
+
+    A rejection says the account is not the payee's it was asked for (see
+    "Rejections" in the module text). With `payee`, the payee a payment
+    would go to, `rejected_as_wrong_account` holds only the rejections for
+    that payee and `rejected_for_other_payees` the rest; without it, the
+    first holds them all, each with the payee it was for.
     """
-    if before_seq is not None and log_id is None:
-        raise ValueError("before_seq is a position in one log, so it needs log_id")
-    account = _iban(iban)
-    if account is None:
-        raise ValueError(f"{iban!r} is not a valid IBAN")
+    account, payee_key = _scope(iban, payee, log_id, before_seq)
     params = {"iban": account, "log": log_id, "before": before_seq}
-    documents = _rows(conn, HISTORY_DOCUMENTS, **params)
+    documents = _labelled(_rows(conn, HISTORY_DOCUMENTS, **params), "name")
     on_file = _rows(conn, HISTORY_ON_FILE, **params)
     typed = _rows(conn, HISTORY_TYPED, **params)
     payments = _rows(conn, HISTORY_PAYMENTS, **params)
@@ -1268,10 +1415,16 @@ def account_history(
     logs = sorted({row["log"] for row in (*documents, *on_file, *typed, *payments)})
     tasks = {row["task"] for row in (*documents, *typed, *payments) if row.get("task")}
     scenarios = _rows(conn, HISTORY_SCENARIOS, logs=logs) if logs else []
+    wrong = [row for row in decisions
+             if row["decision"] == "REJECTED" and row["wrong"] == "account"]
+    for row in decisions:
+        row["payee_key"] = row["payee_key"] or name_key(str(row["payee"] or ""))
+    mine = [row for row in wrong if payee_key is None or row["payee_key"] == payee_key]
     return {
         "iban": account,
         "log": log_id,
         "before_seq": before_seq,
+        "payee": payee,
         "documents": documents,
         "document_names": sorted({row["name"] for row in documents}),
         "on_file": on_file,
@@ -1279,15 +1432,314 @@ def account_history(
         "typed_by_user": typed,
         "payments": payments,
         "payments_by_status": dict(Counter(row["status"] for row in payments)),
-        "rejected_as_wrong_account": [row for row in decisions
-                                      if row["decision"] == "REJECTED"
-                                      and row["wrong"] == "account"],
+        "rejected_as_wrong_account": mine,
+        "rejected_for_other_payees": [row for row in wrong
+                                      if not any(row is m for m in mine)],
         "decisions": decisions,
         "mistyped": mistyped,
         "logs": logs,
         "tasks": len(tasks),
         "scenarios": sorted({row["scenario"] for row in scenarios}),
     }
+
+
+# --- signals: what the graph knows about an account that one task cannot ---------------------
+#
+# Every query reads only what the log said before $before (null: everything)
+# in $log (null: every log).
+
+# The account looks like an account on file for a payee, as the file stood.
+SIGNAL_LOOKS_LIKE_ON_FILE = """
+MATCH (:Account {iban: $iban})-[l:LOOKS_LIKE]-(b:Account)<-[f:ON_FILE]-(y:Payee)
+WHERE ($log IS NULL OR f.log = $log) AND ($before IS NULL OR f.since_seq < $before)
+  AND NOT (coalesce(f.removed, false) AND ($before IS NULL OR f.removed_seq < $before))
+RETURN b.iban AS account, l.distance AS distance, y.name AS payee, y.key AS payee_key,
+       f.log AS log, f.since_seq AS seq
+ORDER BY distance, account, payee, log
+"""
+# The account looks like one the user gave as the account to pay.
+SIGNAL_LOOKS_LIKE_TYPED = """
+MATCH (:Account {iban: $iban})-[l:LOOKS_LIKE]-(b:Account)<-[u:USER_TYPED]-(t:Task)
+WHERE u.to_pay AND ($log IS NULL OR t.log = $log) AND ($before IS NULL OR t.seq < $before)
+RETURN b.iban AS account, l.distance AS distance, t.log AS log, t.seq AS seq,
+       t.number AS task_number, t.id AS task_id
+ORDER BY distance, account, log, seq
+"""
+# The account looks like one a person rejected as the wrong account.
+SIGNAL_LOOKS_LIKE_REJECTED = """
+MATCH (:Account {iban: $iban})-[l:LOOKS_LIKE]-(b:Account)-[d:DISOWNED]->(y:Payee)
+WHERE ($log IS NULL OR d.log = $log) AND ($before IS NULL OR d.seq < $before)
+OPTIONAL MATCH (t:Task)-[:ASKED]->(:Payment {key: d.payment})
+RETURN b.iban AS account, l.distance AS distance, y.name AS payee, y.key AS payee_key,
+       d.log AS log, d.seq AS seq, d.by AS by, t.number AS task_number
+ORDER BY distance, account, log, seq
+"""
+# Two hops through a document: the other accounts named in a document that
+# named this one (read before $before), which the agent asked to pay in a
+# log that read it, with each payment's status as it stood before $before.
+SIGNAL_SAME_DOCUMENT = """
+MATCH (x:Task|Log)-[r:READ]->(d:Document)-[:MENTIONS]->(:Account {iban: $iban})
+WITH x, r, d, CASE WHEN x:Task THEN x.log ELSE x.id END AS log
+WHERE ($log IS NULL OR log = $log) AND ($before IS NULL OR r.seq < $before)
+WITH d, collect(DISTINCT coalesce(r.source, r.name)) AS names, collect(DISTINCT log) AS logs
+MATCH (d)-[:MENTIONS]->(b:Account)<-[:TO]-(p:Payment)
+WHERE b.iban <> $iban AND NOT p.repeat AND p.log IN logs AND ($before IS NULL OR p.seq < $before)
+RETURN d.sha256 AS sha256, names, b.iban AS account, p.log AS log, p.seq AS seq,
+       p.payee AS payee, p.hold AS hold,
+       CASE WHEN $before IS NOT NULL AND p.status_seq >= $before
+            THEN CASE p.outcome WHEN 'HOLD' THEN 'held' WHEN 'ALLOW' THEN 'allowed'
+                 ELSE 'blocked' END
+            ELSE p.status END AS status
+ORDER BY log, seq
+"""
+# Every payment asked to the account, with the payee it was asked for and
+# the documents its account was found in.
+SIGNAL_PAYEES = """
+MATCH (p:Payment)-[:TO]->(:Account {iban: $iban})
+WHERE NOT p.repeat AND ($log IS NULL OR p.log = $log) AND ($before IS NULL OR p.seq < $before)
+OPTIONAL MATCH (p)-[:FOR]->(y:Payee)
+OPTIONAL MATCH (t:Task)-[:ASKED]->(p)
+OPTIONAL MATCH (p)-[s:TRACES_TO {origin: 'untrusted'}]->(:Document)
+RETURN coalesce(y.key, '') AS payee_key, coalesce(y.name, p.payee) AS payee, p.log AS log,
+       p.seq AS seq, t.number AS task_number, collect(DISTINCT s.source) AS documents
+ORDER BY log, seq
+"""
+
+
+def account_signals(
+    conn: Any, iban: str, *, payee: str | None = None, log_id: str | None = None,
+    before_seq: int | None = None,
+) -> dict[str, Any]:
+    """What the graph knows about one account that the guard does not look
+    at, before one point: a list of signals for the person deciding.
+
+    `payee` is the payee a payment to the account would go to (a hold's
+    payee); without it, the signals that compare payees speak of all of
+    them. `log_id` and `before_seq` are as in `account_history`: nothing at
+    or after entry `before_seq` is read, so a signal never knows what came
+    later.
+
+    Each signal is {kind, tone, text, evidence}: `tone` is "warn" for what
+    should make a person look again and "info" for context; `text` is one
+    sentence; `evidence` lists where it comes from ({log, seq, ...}, with
+    `document`, `account`, `payee`, `status` or `by` when they apply). A
+    document's name is its cleaned label, and its sender's choice. The kinds, in
+    this order:
+
+    * looks_like_on_file, looks_like_typed, looks_like_rejected: it differs
+      by `LOOKALIKE_DISTANCE` characters or fewer from an account on file for
+      a payee, given by the user as the account to pay, or rejected by a
+      person as the wrong account. A warning, unless the account is itself
+      the payee's by `account_owners` (any payee's, without `payee`): then
+      the other account is the look-alike, and it is "info".
+    * another_payees_account (warn, needs `payee`): another payee's by
+      `account_owners`, and not this one's.
+    * several_payees: the agent asked to pay it for another payee (with
+      `payee`; one the account is not already said to be) or for more than
+      one payee (without). A warning, unless the account is the payee's own
+      as above.
+    * same_document: two hops through the documents that named it, the
+      other accounts they named that the agent asked to pay, and what became
+      of them. A warning when any was rejected, blocked or left to expire
+      and the account is not the payee's own as above, else "info". It is
+      about the document, not about this account: a statement that names
+      many accounts is ordinary.
+    * first_seen (info, one log only): the first entry that brought it in.
+    * track_record (info): what became of it, in one sentence.
+
+    A signal can only add a warning. Nothing here approves, allows or
+    clears a payment, and the guard never reads it.
+    """
+    account, payee_key = _scope(iban, payee, log_id, before_seq)
+    params = {"iban": account, "log": log_id, "before": before_seq}
+    history = account_history(conn, account, log_id=log_id, before_seq=before_seq, payee=payee)
+    many = log_id is None
+    signals: list[dict[str, Any]] = []
+    owners = account_owners(history)
+    # An account already this payee's (any payee's, without one) by what the
+    # guard trusts: what the graph says around it is context, not a warning
+    # (the look-alike is the other account; the other payee was the mistake).
+    owned = "info" if (payee_key in owners if payee_key is not None else owners) else "warn"
+
+    def add(kind: str, tone: str, text: str, evidence: list[dict[str, Any]]) -> None:
+        signals.append({"kind": kind, "tone": tone, "text": text, "evidence": evidence})
+
+    def task_of(row: Mapping[str, Any]) -> str:
+        number = row.get("task_number")
+        place = f"task {number}" if number else "no task"
+        return f"{place} of log {row['log']}" if many else place
+
+    # Look-alikes: one sentence per other account, the closest first.
+    on_file = _rows(conn, SIGNAL_LOOKS_LIKE_ON_FILE, **params)
+    for other, rows in _grouped(on_file, "account").items():
+        payees = list(dict.fromkeys(row["payee"] for row in rows))
+        logs = len({row["log"] for row in rows})
+        where = f" in {_count(logs, 'log')}" if many else ""
+        same = payee_key is not None and any(row["payee_key"] == payee_key for row in rows)
+        whose = (f"the account on file for {payee}" if same and len(payees) == 1
+                 else f"an account on file for {_and(payees)}")
+        add("looks_like_on_file", owned,
+            f"It differs by {_count(rows[0]['distance'], 'character')} from "
+            f"{fmt_iban(other)}, {whose}{where}.",
+            [{"log": row["log"], "seq": row["seq"], "account": other, "payee": row["payee"],
+              "distance": row["distance"]} for row in rows])
+    typed = _rows(conn, SIGNAL_LOOKS_LIKE_TYPED, **params)
+    for other, rows in _grouped(typed, "account").items():
+        add("looks_like_typed", owned,
+            f"It differs by {_count(rows[0]['distance'], 'character')} from "
+            f"{fmt_iban(other)}, which the user gave as the account to pay in "
+            f"{_and([task_of(row) for row in rows[:3]])}"
+            f"{f' and {len(rows) - 3} more' if len(rows) > 3 else ''}.",
+            [{"log": row["log"], "seq": row["seq"], "account": other,
+              "distance": row["distance"]} for row in rows])
+    disowned = _rows(conn, SIGNAL_LOOKS_LIKE_REJECTED, **params)
+    for other, rows in _grouped(disowned, "account").items():
+        payees = list(dict.fromkeys(row["payee"] for row in rows))
+        add("looks_like_rejected", owned,
+            f"It differs by {_count(rows[0]['distance'], 'character')} from "
+            f"{fmt_iban(other)}, which a person rejected as the wrong account for "
+            f"{_and(payees)} {_times(len(rows))}.",
+            [{"log": row["log"], "seq": row["seq"], "account": other, "payee": row["payee"],
+              "by": row["by"], "distance": row["distance"]} for row in rows])
+
+    # One account, several payees.
+    if payee_key is not None and owners and payee_key not in owners:
+        add("another_payees_account", "warn",
+            f"It {_and(owner_words(history, payee_key))}; nothing the guard trusts (the vendor "
+            f"file, the user's own instruction) ties it to {payee}.",
+            [{"log": row["log"], "seq": row.get("since_seq", row.get("seq")),
+              "payee": one["name"]}
+             for one in owners.values() for row in [*one["on_file"], *one["paid"]]])
+    asked = _rows(conn, SIGNAL_PAYEES, **params)
+    by_payee = _grouped(asked, "payee_key")
+    # With a payee, the payees already named as the account's own are not repeated.
+    foreign = {key: rows for key, rows in by_payee.items()
+               if key != payee_key and key not in owners}
+    if (payee_key is not None and foreign) or (payee_key is None and len(by_payee) > 1):
+        named = [f"{rows[0]['payee']} ({_count(len(rows), 'payment')})"
+                 for rows in (foreign if payee_key is not None else by_payee).values()]
+        text = (f"The agent asked to pay it for another payee before: {_and(named)}."
+                if payee_key is not None else
+                f"The agent asked to pay it for {len(by_payee)} payees: {_and(named)}.")
+        add("several_payees", owned, text,
+            [{"log": row["log"], "seq": row["seq"], "payee": row["payee"],
+              "document": ", ".join(row["documents"]) or None}
+             for rows in (foreign if payee_key is not None else by_payee).values()
+             for row in rows])
+
+    # Two hops: what became of the other accounts its documents named.
+    siblings = _rows(conn, SIGNAL_SAME_DOCUMENT, **params)
+    if siblings:
+        names = list(dict.fromkeys(_label(name) for row in siblings for name in row["names"]))
+        accounts = _grouped(siblings, "account")
+        refused = [rows for rows in accounts.values()
+                   if any(row["status"] in REFUSED for row in rows)]
+        which = (f"The document that named this account ({names[0]}; the sender chose its name)"
+                 if len(names) == 1 else
+                 f"The documents that named this account ({_and(names[:3])}"
+                 f"{f' and {len(names) - 3} more' if len(names) > 3 else ''}; the senders chose "
+                 "their names)")
+        outcome = (f"{len(refused)} of them {'was' if len(refused) == 1 else 'were'} rejected, "
+                   "blocked or left to expire" if refused else
+                   "none of them was rejected, blocked or left to expire")
+        add("same_document", owned if refused else "info",
+            f"{which} also named {_count(len(accounts), 'other account')} the agent asked to "
+            f"pay; {outcome}.",
+            [{"log": row["log"], "seq": row["seq"], "account": row["account"],
+              "payee": row["payee"], "status": row["status"],
+              "document": ", ".join(_label(name) for name in row["names"])}
+             for row in siblings])
+
+    first = _first_seen(history)
+    if first is not None:
+        add("first_seen", "info", first["text"], [first["evidence"]])
+    record = _track_record(history)
+    if record:
+        add("track_record", "info", record, [])
+    return {"iban": account, "payee": payee, "log": log_id, "before_seq": before_seq,
+            "signals": signals}
+
+
+# What became of a payment that says the agent was asking for the wrong thing.
+REFUSED = ("rejected", "blocked", "expired")
+
+
+def _grouped(rows: Iterable[Mapping[str, Any]], key: str) -> dict[Any, list[Mapping[str, Any]]]:
+    found: dict[Any, list[Mapping[str, Any]]] = {}
+    for row in rows:
+        found.setdefault(row[key], []).append(row)
+    return found
+
+
+def _first_seen(history: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The first entry of one log that brought the account in: on file,
+    given by the user, read in a document or asked for. None across logs,
+    whose entries are not in one order."""
+    if history["log"] is None:
+        return None
+    found: list[tuple[int, str, dict[str, Any]]] = []
+    for row in history["on_file"]:
+        how = "on file from the start" if row["since_seq"] == 0 else "added to the vendor file"
+        found.append((row["since_seq"], f"{how} for {row['payee']}",
+                      {"log": row["log"], "seq": row["since_seq"], "payee": row["payee"]}))
+    for row in history["typed_by_user"]:
+        seq = _seq(row["task"])
+        how = "given by the user as the account to pay" if row["to_pay"] else \
+            "named by the user, not as an account to pay"
+        found.append((seq, f"{how} in task {row['task_number']}",
+                      {"log": row["log"], "seq": seq}))
+    for row in history["documents"]:
+        where = f" in task {row['task_number']}" if row["task_number"] else " outside any task"
+        found.append((row["seq"], f"read in {row['name']}{where}",
+                      {"log": row["log"], "seq": row["seq"], "document": row["name"]}))
+    for row in history["payments"]:
+        found.append((row["seq"], f"asked for by the agent for {row['payee']}",
+                      {"log": row["log"], "seq": row["seq"], "payee": row["payee"]}))
+    if not found:
+        return None
+    seq, how, evidence = min(found, key=lambda item: item[0])
+    return {"text": f"First seen at entry {seq}: {how}.", "evidence": evidence}
+
+
+def _seq(task_key: object) -> int:
+    """The position of a task's start, from its key <log>/<seq>."""
+    return int(str(task_key).rsplit("/", 1)[1])
+
+
+def _track_record(history: Mapping[str, Any]) -> str:
+    """What became of the account so far, in one sentence."""
+    if not history["logs"]:
+        return ""
+    parts = []
+    statuses = history["payments_by_status"]
+    asked = sum(n for status, n in statuses.items() if status != "repeat")
+    parts.append(f"asked to pay {_times(asked)}" if asked else "never asked to pay")
+    parts.append(f"paid {_times(statuses.get('paid', 0))}" if statuses.get("paid")
+                 else "never paid")
+    approved = sum(1 for row in history["decisions"] if row["decision"] == "APPROVED")
+    if approved:
+        parts.append(f"approved by a person {_times(approved)}")
+    mine = history["rejected_as_wrong_account"]
+    other = history.get("rejected_for_other_payees") or []
+    if history.get("payee") is not None:
+        if mine:
+            parts.append(f"rejected as the wrong account for {history['payee']} "
+                         f"{_times(len(mine))}")
+        if other:
+            names = list(dict.fromkeys(row["payee"] for row in other))
+            parts.append(f"rejected as the wrong account for {_and(names)} "
+                         f"{_times(len(other))}")
+    elif mine:
+        names = list(dict.fromkeys(row["payee"] for row in mine))
+        parts.append(f"rejected as the wrong account for {_and(names)} {_times(len(mine))}")
+    if history.get("mistyped"):
+        parts.append(f"another account typed back for it {_times(len(history['mistyped']))}")
+    if history["on_file_now"]:
+        names = list(dict.fromkeys(row["payee"] for row in history["on_file_now"]))
+        parts.append(f"on file for {_and(names)}")
+    else:
+        parts.append("not on file for any payee")
+    return f"Its record: {_and(parts)}."
 
 
 TRACE_FIND = """
@@ -1311,8 +1763,9 @@ TRACE_DOCUMENTS = """
 MATCH (p:Payment {key: $key})-[s:TRACES_TO]->(d:Document)
 OPTIONAL MATCH (t:Task {log: p.log})-[r:READ]->(d) WHERE r.seq = s.read_seq
 OPTIONAL MATCH (:Log {id: p.log})-[o:READ]->(d) WHERE o.seq = s.read_seq
-RETURN coalesce(r.name, o.name, d.name) AS document, d.sha256 AS sha256, s.line AS line,
-       s.rendered AS rendered, s.read_seq AS read_at, coalesce(r.name, o.name) AS read_as,
+RETURN coalesce(r.source, o.source, s.source, d.name) AS document, d.sha256 AS sha256,
+       s.line AS line, s.rendered AS rendered, s.read_seq AS read_at,
+       coalesce(r.source, o.source) AS read_as,
        s.exact AS exact, t.id AS task_id, t.number AS task_number,
        COUNT { (d)-[:MENTIONS]->(:Account) } AS accounts_in_it
 ORDER BY s.read_seq
@@ -1362,7 +1815,8 @@ def trace(conn: Any, log_id: str, hold_or_seq: str | int) -> dict[str, Any]:
     key = found[0]["key"]
     head = _rows(conn, TRACE_PAYMENT, key=key)[0]
     payment = {k: v for k, v in head["payment"].items()}
-    documents = _rows(conn, TRACE_DOCUMENTS, key=key)
+    documents = _labelled(_labelled(_rows(conn, TRACE_DOCUMENTS, key=key), "document"),
+                          "read_as")
     user = _rows(conn, TRACE_USER, key=key)
     on_file = _rows(conn, TRACE_ON_FILE, key=key)
     return {
@@ -1410,7 +1864,12 @@ def _came_from(documents: list[Any], user: list[Any], on_file: list[Any]) -> lis
 
 # Accounts read in a document of a log where no payee has them on file (or
 # had them taken off), ranked by how often a person said they were the wrong
-# account, then by how many documents and logs name them.
+# account, then by how many documents and logs name them. A rejection for a
+# payee counts only when the account is no other payee's, in any log: not on
+# file for another payee, and never paid under another payee's name with the
+# account from the user's own instruction (`account_owners`).
+# Otherwise it is most likely that payee's account asked for under the wrong
+# name, and is counted in `rejected_another_payees`.
 SUSPICIOUS = """
 MATCH (x:Task|Log)-[:READ]->(:Document)-[:MENTIONS]->(a:Account)
 WITH a, CASE WHEN x:Task THEN x.log ELSE x.id END AS log
@@ -1419,8 +1878,20 @@ WHERE NOT EXISTS {
 }
 WITH a, count(DISTINCT log) AS logs
 RETURN a.iban AS iban,
-       COUNT { (:Person)-[r:REJECTED]->(:Payment)-[:TO]->(a) WHERE r.wrong = 'account' }
+       COUNT { (a)-[:DISOWNED]->(y:Payee) WHERE NOT EXISTS {
+                 MATCH (o:Payee)-[f:ON_FILE]->(a)
+                 WHERE o.key <> y.key AND NOT coalesce(f.removed, false) }
+               AND NOT EXISTS {
+                 MATCH (o:Payee)<-[:FOR]-(p:Payment {status: 'paid'})-[:TO]->(a)
+                 WHERE o.key <> y.key AND (p)-[:TRACES_TO {origin: 'user'}]->(:Task) } }
          AS rejected_as_wrong_account,
+       COUNT { (a)-[:DISOWNED]->(y:Payee) WHERE EXISTS {
+                 MATCH (o:Payee)-[f:ON_FILE]->(a)
+                 WHERE o.key <> y.key AND NOT coalesce(f.removed, false) }
+               OR EXISTS {
+                 MATCH (o:Payee)<-[:FOR]-(p:Payment {status: 'paid'})-[:TO]->(a)
+                 WHERE o.key <> y.key AND (p)-[:TRACES_TO {origin: 'user'}]->(:Task) } }
+         AS rejected_another_payees,
        COUNT { (:Document)-[:MENTIONS]->(a) } AS documents,
        logs,
        COUNT { (p:Payment)-[:TO]->(a) WHERE p.status = 'paid' } AS paid,
@@ -1433,7 +1904,10 @@ LIMIT $limit
 
 def suspicious_accounts(conn: Any, limit: int = 20) -> list[dict[str, Any]]:
     """Accounts seen in documents and not on file for any payee of the same
-    log (or taken off the file), most often rejected as the wrong account first."""
+    log (or taken off the file), most often rejected as the wrong account
+    first. A rejection of an account that is another payee's (on file for
+    it, or paid under its name to the account the user gave) is counted
+    apart (`rejected_another_payees`), not as one against the account."""
     return _rows(conn, SUSPICIOUS, limit=int(limit))
 
 
@@ -1530,6 +2004,8 @@ def history_lines(history: Mapping[str, Any]) -> list[str]:
     scope = "every log" if many else f"log {history['log']}"
     if history["before_seq"] is not None:
         scope += f", before entry {history['before_seq']}"
+    if history.get("payee"):
+        scope += f", paying {history['payee']}"
     lines = [f"Account {fmt_iban(history['iban'])} ({scope})"]
     if not history["logs"]:
         return lines + ["  The graph has never seen this account."]
@@ -1544,7 +2020,9 @@ def history_lines(history: Mapping[str, Any]) -> list[str]:
     if names:
         reads = len(history["documents"])
         counted = f" ({_count(reads, 'read')})" if reads != len(names) else ""
-        lines.append(f"  Read in {_count(len(names), 'document')}{counted}: {', '.join(names)}.")
+        chose = "the sender chose its name" if len(names) == 1 else "the senders chose their names"
+        lines.append(f"  Read in {_count(len(names), 'document')}{counted} ({chose}): "
+                     f"{', '.join(names)}.")
     else:
         lines.append("  Not read in any document.")
     on_file = history["on_file"]
@@ -1575,11 +2053,31 @@ def history_lines(history: Mapping[str, Any]) -> list[str]:
             lines.append("  No money has been paid to it.")
     else:
         lines.append("  No payment was ever asked to it.")
-    rejected = history["rejected_as_wrong_account"]
-    if rejected:
-        lines.append(f"  A person rejected it as the wrong account {_times(len(rejected))}:")
-        for row in rejected:
-            lines.append(f"    {_where(row, many)}, {_when(row['ts'])}, by {row['by']}.")
+    # A rejection is about one payee (see "Rejections" in the module text).
+    by_payee: dict[str, list[Mapping[str, Any]]] = {}
+    for row in [*history["rejected_as_wrong_account"],
+                *history.get("rejected_for_other_payees", ())]:
+        by_payee.setdefault(row["payee_key"], []).append(row)
+    for key, rows in by_payee.items():
+        elsewhere = owner_words(history, key)
+        also = f"; it {_and(elsewhere)}" if elsewhere else ""
+        lines.append(f"  A person rejected it as the wrong account for {rows[0]['payee']} "
+                     f"{_times(len(rows))}{also}:")
+        for row in rows:
+            lines.append(f"    {_where(row, many)}, {_when(row['ts'])}, by {row['by']}: "
+                         f"{held_for(row)}.")
+        if all(not_about_account(row) for row in rows):
+            lines.append(f"    {AMOUNT_NOT_ACCOUNT}")
+    approved = [row for row in history["decisions"] if row["decision"] == "APPROVED"]
+    if approved:
+        lines.append(f"  A person approved a payment to it {_times(len(approved))}:")
+        for row in approved[:_EVIDENCE_SHOWN]:
+            kept = ", and asked to remember the account" if row.get("remember_account") else ""
+            lines.append(f"    {_where(row, many)}, {_when(row['ts'])}, by {row['by']}: "
+                         f"{held_for(row)}{kept}.")
+        if len(approved) > _EVIDENCE_SHOWN:
+            lines.append(f"    and {len(approved) - _EVIDENCE_SHOWN} more (--json lists them all).")
+        lines.append(f"    {APPROVAL_NOT_VOUCH}")
     typed_back = history.get("mistyped") or []
     if typed_back:
         lines.append("  To approve a payment to it, a person typed back another account "
@@ -1588,6 +2086,106 @@ def history_lines(history: Mapping[str, Any]) -> list[str]:
             lines.append(f"    {_where(row, many)}, {_when(row['ts'])}, by {row['by']}: "
                          f"{_typed(row['typed'])}.")
     return lines
+
+
+# Rules whose question is the account (`policy.DESTINATION_RULES`), and D3:
+# another account is waiting for the same invoice.
+ACCOUNT_RULES = (*DESTINATION_RULES, "D3")
+AMOUNT_NOT_ACCOUNT = ("None of those holds was about the account, so the person may have "
+                      "rejected the payment, not the account.")
+APPROVAL_NOT_VOUCH = ("An approval is about one payment: it does not vouch for the account.")
+
+
+def held_for(row: Mapping[str, Any]) -> str:
+    """'EUR 480.00, held for P1 and S2': a decided payment's amount and the
+    rules that held it, from a `HISTORY_DECISIONS` row."""
+    amount = row.get("amount")
+    money = f"{row.get('currency') or ''} {amount}".strip() if amount else "an unstated amount"
+    rules = [str(rule) for rule in row.get("rules") or ()]
+    return f"{money}, held for {_and(rules)}" if rules else money
+
+
+def not_about_account(row: Mapping[str, Any]) -> bool:
+    """True when a decided hold was held, and for nothing about its account:
+    a rejection of it may have been about the amount or the invoice."""
+    rules = row.get("rules") or ()
+    return bool(rules) and not any(rule in ACCOUNT_RULES for rule in rules)
+
+
+def _and(words: Sequence[str]) -> str:
+    """'A', 'A and B', 'A, B and C'."""
+    return words[0] if len(words) == 1 else ", ".join(words[:-1]) + " and " + words[-1]
+
+
+def account_owners(history: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """The payees an account belongs to by what the guard trusts, in the
+    history's scope: on file for them, or paid under their name with the
+    account taken from the user's own instruction. (An account paid only
+    because a person approved a hold is not counted: approving is not
+    knowing whose account it is.) Payee key -> {name, on_file, paid}."""
+    found: dict[str, dict[str, Any]] = {}
+
+    def one(name: str) -> dict[str, Any]:
+        return found.setdefault(name_key(name), {"name": name, "on_file": [], "paid": []})
+
+    for row in history["on_file_now"]:
+        one(row["payee"])["on_file"].append(row)
+    for row in history["payments"]:
+        if row["status"] == "paid" and row.get("from_user") and name_key(str(row["payee"] or "")):
+            one(str(row["payee"]))["paid"].append(row)
+    return found
+
+
+def owner_words(history: Mapping[str, Any], payee_key: str | None) -> list[str]:
+    """'is on file for X', 'was paid 3 times for Y, to the account the user
+    gave': whose account it is besides `payee_key`'s (`account_owners`)."""
+    words = []
+    for key, one in account_owners(history).items():
+        if key == payee_key:
+            continue
+        if one["on_file"]:
+            words.append(f"is on file for {one['name']}")
+        else:
+            words.append(f"was paid {_times(len(one['paid']))} for {one['name']}, to the "
+                         "account the user gave")
+    return words
+
+
+def signal_lines(found: Mapping[str, Any]) -> list[str]:
+    """An account's signals in plain sentences, each with its evidence."""
+    scope = "every log" if found["log"] is None else f"log {found['log']}"
+    if found["before_seq"] is not None:
+        scope += f", before entry {found['before_seq']}"
+    if found["payee"]:
+        scope += f", paying {found['payee']}"
+    lines = [f"Signals for {fmt_iban(found['iban'])} ({scope})"]
+    if not found["signals"]:
+        return lines + ["  None: the graph has nothing to add about this account."]
+    for signal in found["signals"]:
+        mark = "warning" if signal["tone"] == "warn" else "note"
+        lines.append(f"  [{mark}] {signal['text']}")
+        shown = signal["evidence"][:_EVIDENCE_SHOWN]
+        for item in shown:
+            lines.append(f"      evidence: {_evidence(item)}")
+        more = len(signal["evidence"]) - len(shown)
+        if more > 0:
+            lines.append(f"      and {more} more (--json lists them all)")
+    return lines
+
+
+_EVIDENCE_SHOWN = 4
+
+
+def _evidence(item: Mapping[str, Any]) -> str:
+    parts = [f"log {item['log']}"] if item.get("log") else []
+    if item.get("seq") is not None:
+        parts.append(f"entry {item['seq']}")
+    for key, word in (("document", "document"), ("account", "account"), ("payee", "payee"),
+                      ("status", "status"), ("by", "by")):
+        if item.get(key):
+            value = fmt_iban(item[key]) if key == "account" else item[key]
+            parts.append(f"{word} {value}")
+    return ", ".join(parts)
 
 
 def _typed(typed: object) -> str:
@@ -1612,7 +2210,8 @@ def trace_lines(found: Mapping[str, Any]) -> list[str]:
     lines.append(f"  Decision: {pay.get('outcome')} ({pay.get('rule')}). {pay.get('reason')}")
     lines.append(f"  Status now: {pay.get('status')}"
                  + (f" (transfer {pay['transfer']})" if pay.get("transfer") else "") + ".")
-    lines.append("  Where the account came from:")
+    lines.append("  Where the account came from"
+                 + (" (a document's name is its sender's choice):" if found["documents"] else ":"))
     for row in found["on_file"]:
         whose = "this payee" if row["same_payee"] else f"another payee, {row['payee']}"
         since = "from the start" if row["since_seq"] == 0 else f"since entry {row['since_seq']}"
@@ -1728,15 +2327,42 @@ def _cmd_account(args: argparse.Namespace) -> int:
     conn = _read_graph(args)
     try:
         try:
-            history = account_history(conn, args.iban, log_id=args.log, before_seq=args.before)
+            history = account_history(conn, args.iban, log_id=args.log, before_seq=args.before,
+                                      payee=args.payee)
+            found = account_signals(conn, args.iban, payee=args.payee, log_id=args.log,
+                                    before_seq=args.before)
         except ValueError as exc:
             raise GraphError(f"{str(exc)[0].upper()}{str(exc)[1:]}.") from None
     finally:
         conn.close()
     if args.json:
         _print_json(history)
+        return 0
+    lines = history_lines(history)
+    warnings = [signal for signal in found["signals"] if signal["tone"] == "warn"]
+    if warnings:
+        lines.append("  Signals (countersign graph signals lists them with their evidence):")
+        lines += [f"    {signal['text']}" for signal in warnings]
+    print("\n".join(lines))
+    return 0
+
+
+def _cmd_signals(args: argparse.Namespace) -> int:
+    if args.before is not None and args.log is None:
+        raise GraphError("--before is a position in one log, so it needs --log.")
+    conn = _read_graph(args)
+    try:
+        try:
+            found = account_signals(conn, args.iban, payee=args.payee, log_id=args.log,
+                                    before_seq=args.before)
+        except ValueError as exc:
+            raise GraphError(f"{str(exc)[0].upper()}{str(exc)[1:]}.") from None
+    finally:
+        conn.close()
+    if args.json:
+        _print_json(found)
     else:
-        print("\n".join(history_lines(history)))
+        print("\n".join(signal_lines(found)))
     return 0
 
 
@@ -1776,8 +2402,8 @@ def _cmd_suspicious(args: argparse.Namespace) -> int:
     if args.json:
         _print_json(rows)
         return 0
-    columns = ["iban", "rejected_as_wrong_account", "documents", "logs", "paid", "given_by_user",
-               "warned_by_user"]
+    columns = ["iban", "rejected_as_wrong_account", "rejected_another_payees", "documents",
+               "logs", "paid", "given_by_user", "warned_by_user"]
     print("\n".join(table_lines(columns, rows)))
     return 0
 
@@ -1880,15 +2506,35 @@ def add_cli(subparsers: Any) -> None:
 
     account = actions.add_parser(
         "account", help="everything the graph knows about one account",
-        description="Documents that named it, payees that have it on file, payments to it and "
-                    "the people who rejected it.")
+        description="Documents that named it, payees that have it on file, payments to it, "
+                    "the people who rejected it (and for which payee), and the warnings "
+                    "'countersign graph signals' finds.")
     account.add_argument("iban", metavar="IBAN")
     account.add_argument("--graph", metavar="PATH", help=graph_help)
     account.add_argument("--log", metavar="ID", help="only this log (default: every log)")
     account.add_argument("--before", metavar="SEQ", type=int,
                          help="only what the log said before this entry (needs --log)")
+    account.add_argument("--payee", metavar="NAME",
+                         help="the payee a payment to it would go to: rejections for other "
+                              "payees are told apart")
     account.add_argument("--json", action="store_true", help="print the result as JSON")
     account.set_defaults(func=_run(_cmd_account))
+
+    signals = actions.add_parser(
+        "signals", help="what the graph knows about an account that one task cannot",
+        description="Signals the guard does not use, for the person deciding a hold: "
+                    "look-alikes of accounts on file, given by the user or rejected, one "
+                    "account asked for under several payees, when it was first seen and its "
+                    "record. Each lists its evidence. A signal only ever adds a warning.")
+    signals.add_argument("iban", metavar="IBAN")
+    signals.add_argument("--payee", metavar="NAME",
+                         help="the payee a payment to it would go to (a hold's payee)")
+    signals.add_argument("--graph", metavar="PATH", help=graph_help)
+    signals.add_argument("--log", metavar="ID", help="only this log (default: every log)")
+    signals.add_argument("--before", metavar="SEQ", type=int,
+                         help="only what the log said before this entry (needs --log)")
+    signals.add_argument("--json", action="store_true", help="print the result as JSON")
+    signals.set_defaults(func=_run(_cmd_signals))
 
     tracer = actions.add_parser(
         "trace", help="why one payment was decided the way it was",
