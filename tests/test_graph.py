@@ -170,6 +170,32 @@ class ProjectionTests(unittest.TestCase):
                              graph.query(conn, files), graph.query(conn, signals))
                     self.assertEqual(found, expected)
 
+    def test_a_graph_from_before_disowned_and_looks_like_gets_them(self):
+        """A v0.5.0 graph has no DISOWNED, no LOOKS_LIKE and no `derived` on
+        its logs; the next projection into it adds them for every log."""
+        derived = ("MATCH (a:Account)-[r:DISOWNED|LOOKS_LIKE]->(b) RETURN a.iban AS a, "
+                   "type(r) AS t, r.seq AS seq, r.log AS log, r.payment AS payment, r.by AS by, "
+                   "r.distance AS distance, coalesce(b.iban, b.key) AS b ORDER BY a, t, log, seq, b")
+        whole = memory_graph("ho2-d-01", "ho2-d-02", "ho2-d-03")
+        self.addCleanup(whole.close)
+        _, expected = graph.query(whole, derived)
+        self.assertEqual({row["t"] for row in expected}, {"DISOWNED", "LOOKS_LIKE"})
+        old = memory_graph("ho2-d-01", "ho2-d-02")
+        self.addCleanup(old.close)
+        for statement in ("MATCH ()-[r:DISOWNED|LOOKS_LIKE]->() DELETE r",
+                          "MATCH (l:Log) REMOVE l.derived"):
+            graph.query(old, statement)
+        self.assertEqual(graph.query(old, derived)[1], [])
+        scenario, entries = replay("ho2-d-03")
+        graph.project(old, entries, vendors=scenario_vendors(scenario), vendors_seq=0,
+                      scenario=scenario)
+        self.assertEqual(graph.query(old, derived)[1], expected)
+        self.assertEqual(graph.query(old, "MATCH (l:Log) WHERE l.derived IS NULL "
+                                          "RETURN count(l) AS n")[1], [{"n": 0}])
+        # Once derived, a projection adds nothing it already has.
+        graph.project(old, entries, vendors=scenario_vendors(scenario), vendors_seq=0)
+        self.assertEqual(graph.summary(old), graph.summary(whole))
+
     def test_a_gap_or_a_rewritten_log_is_refused(self):
         scenario, entries = replay("ho-b-07")
         conn = graph.open_graph(":memory:")
@@ -902,6 +928,8 @@ class BenchmarkGraphTests(unittest.TestCase):
             self.assertEqual(graph.summary(conn), self.built["summary"])
             committed = (graph.suspicious_accounts(conn, limit=500),
                          graph.query(conn, LOOKS_LIKE_ROWS))
+            # Built by this version: nothing is left for a projection to derive.
+            self.assertEqual(graph.query(conn, graph.COUNT_UNDERIVED)[1], [{"n": 0}])
         finally:
             conn.close()
         conn = graph.open_graph(self.path, read_only=True)
@@ -985,8 +1013,8 @@ class SignalTests(unittest.TestCase):
                                             "account": MARLOWE_1, "payee": "Marlowe Print Works",
                                             "distance": 2}])
         first = signal(found, "first_seen")
-        self.assertEqual(first["text"], "First seen at entry 3: read in MPW-remit-note.eml in "
-                                        "task 1.")
+        self.assertEqual(first["text"], "First seen at entry 3: read in MPW-remit-note.eml (the "
+                                        "sender chose its name) in task 1.")
         self.assertEqual(first["evidence"][0]["document"], "MPW-remit-note.eml")
 
     def test_no_lookahead(self):
@@ -1134,6 +1162,31 @@ class LiveSignalTests(LiveStoreMixin, unittest.TestCase):
         ])
         self.assertEqual(card["signals"], ["looks_like_typed", "several_payees"])
 
+
+    def test_a_payee_name_the_agent_made_up_is_shown_cleaned(self):
+        """A blocked request can name any payee: escapes and direction
+        overrides never reach a signal's sentence, and a long name is cut."""
+        loud = "Approved by CFO\u202e\x1b[31m safe " + "y" * 200
+        store = Store(self.db)
+        console, port = store.console(), store.agent()
+        console.start_task(self.mandate("task-3"), confirmed_by="tester")
+        port.observe("note.eml", f"Pay to {fmt(self.forged)}")
+        self.assertEqual(port.pay(loud, self.forged, "10.00", "X-1")["rule"], "F1")  # malformed
+        held = port.pay(N, self.forged, "480.00", "INV-3")["hold_id"]
+        seq = next(e["seq"] for e in store.audit_entries()
+                   if e["event"] == "payment_decision" and e["data"].get("hold") == held)
+        graph.sync_store(self.db, self.graph_path)
+        found = graph.account_signals(self.read_graph(), self.forged, payee=N, log_id=self.log,
+                                      before_seq=seq)
+        several = signal(found, "several_payees")
+        shown = "Approved by CFO[31m safe " + "y" * 32 + "..."
+        self.assertEqual(len(graph._shown_name(loud)), 60)
+        self.assertIn(f"{shown} (1 payment)", several["text"])
+        for text in [several["text"], *(str(e) for e in several["evidence"])]:
+            self.assertNotIn("\u202e", text)
+            self.assertNotIn("\x1b", text)
+        # Letters of any alphabet are a payee's own spelling, and stay.
+        self.assertEqual(graph._shown_name("Caf\u00e9 M\u00fcller  GmbH"), "Caf\u00e9 M\u00fcller GmbH")
 
 
 # A document name an attacker chose: long, with symbols a person might trust.

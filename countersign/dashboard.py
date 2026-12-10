@@ -917,9 +917,7 @@ def _connections(
                                           payee=one.payee),
                     task=one.task, starts=starts,
                     typed_back=graph.mistyped(conn, log_id, one.seq) if log_id else (),
-                    signals=graph.account_signals(conn, one.account, payee=one.payee,
-                                                  log_id=log_id,
-                                                  before_seq=one.seq)["signals"])
+                    signals=_signals(graph, conn, one, log_id))
                 for one in asked
             }
         finally:
@@ -929,6 +927,19 @@ def _connections(
               "cards show none.", file=sys.stderr)
         traceback.print_exc(file=sys.stderr)
         return {}
+
+
+def _signals(graph: Any, conn: Any, one: _Asked, log_id: str | None) -> list[Mapping[str, Any]]:
+    """`graph.account_signals` for one held payment. A failure costs only
+    the signals: the card keeps the account's history."""
+    try:
+        return graph.account_signals(conn, one.account, payee=one.payee, log_id=log_id,
+                                     before_seq=one.seq)["signals"]
+    except Exception:
+        print("countersign dashboard: the graph signals could not be read; the hold cards "
+              "show the account's history without them.", file=sys.stderr)
+        traceback.print_exc(file=sys.stderr)
+        return []
 
 
 def lab_connections(run: Run) -> dict[int, dict[str, Any]]:

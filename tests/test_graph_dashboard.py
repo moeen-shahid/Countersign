@@ -188,6 +188,16 @@ class LabTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("approver", data["error"])
 
+    def test_a_signals_failure_keeps_the_history(self):
+        err = io.StringIO()
+        with mock.patch.object(graph, "account_signals", side_effect=RuntimeError("boom")), \
+                contextlib.redirect_stderr(err):
+            run = lab(App(), "ho2-d-02")
+        attempt = run["attempts"][0]
+        self.assertEqual(attempt["connections"]["signals"], [])
+        self.assertIn("Never on file for any payee.", texts(attempt))
+        self.assertIn("signals could not be read", err.getvalue())
+
     def test_a_graph_failure_shows_nothing_and_keeps_the_card(self):
         err = io.StringIO()
         with mock.patch.object(graph, "account_history", side_effect=RuntimeError("boom")), \

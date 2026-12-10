@@ -19,7 +19,9 @@ so projecting the same entries twice adds nothing):
 * `(:Log {id})`: one audit log, which is one guard database or one replayed
   scenario. `synced_seq` and `head_hash` are the last entry projected;
   `start_file` is true once the vendor file the log started with is in the
-  graph (below).
+  graph (below). `derived` is true once its DISOWNED and LOOKS_LIKE are in
+  the graph: a graph from v0.5.0 has neither, and the first projection
+  into it adds them for every log already there.
 * `(:Task {key})`, key `<log>/<seq of task_started>`: one task, with its id,
   number in the log (1, 2, ...), instruction, currency and limits, and
   `ended_why` / `quarantined` when the log says so. Task ids may repeat
@@ -169,6 +171,7 @@ import json
 import os
 import sys
 import time
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
@@ -275,7 +278,7 @@ def _rows(conn: Any, query: str, **params: Any) -> list[dict[str, Any]]:
 
 MERGE_LOG = """
 MERGE (l:Log {id: $log})
-ON CREATE SET l.synced_seq = -1
+ON CREATE SET l.synced_seq = -1, l.derived = true
 SET l += $props
 """
 MERGE_PAYEES = "UNWIND $rows AS r MERGE (y:Payee {key: r.key}) ON CREATE SET y.name = r.name"
@@ -403,6 +406,17 @@ MERGE (a)-[l:LOOKS_LIKE]->(b)
 SET l.distance = r.distance
 """
 LOAD_ACCOUNTS = "MATCH (a:Account) RETURN a.iban AS iban"
+# A graph written before DISOWNED and LOOKS_LIKE existed (v0.5.0) has logs
+# without `derived`. The first projection into it adds both for everything
+# already in it, in the same transaction, and marks every log.
+COUNT_UNDERIVED = "MATCH (l:Log) WHERE l.derived IS NULL RETURN count(l) AS n"
+DERIVE_DISOWNED = """
+MATCH (who:Person)-[r:REJECTED {wrong: 'account'}]->(p:Payment)-[:TO]->(a:Account)
+MATCH (p)-[:FOR]->(y:Payee)
+MERGE (a)-[d:DISOWNED {log: p.log, seq: r.seq}]->(y)
+SET d.payment = p.key, d.by = who.name, d.ts = r.ts
+"""
+SET_DERIVED = "MATCH (l:Log) WHERE l.derived IS NULL SET l.derived = true"
 # One period an account was on file for a payee in one log, from a logged
 # approval (since_seq is its entry), removal or confirmation (since_seq is the
 # period it closes or confirms: the latest one still open, or 0, the file the
@@ -1098,9 +1112,12 @@ def project(
              LINK_TRIGGERED, LINK_APPROVED, LINK_REJECTED, LINK_MISTYPED, LINK_ON_FILE,
              LINK_DISOWNED)
     statements += [(s, {"rows": work.rows[s]}) for s in order if s in work.rows]
-    lookalikes = _lookalike_rows(conn, accounts)
+    upgrade = _rows(conn, COUNT_UNDERIVED)[0]["n"] > 0
+    lookalikes = _lookalike_rows(conn, accounts, every=upgrade)
     if lookalikes:
         statements.append((LINK_LOOKS_LIKE, {"rows": lookalikes}))
+    if upgrade:
+        statements += [(DERIVE_DISOWNED, {}), (SET_DERIVED, {})]
     if scenario is not None:
         statements += _scenario_statements(log, scenario, accounts)
     if fresh:
@@ -1162,21 +1179,29 @@ def lookalike_distance(a: str, b: str) -> int | None:
     return previous[-1]
 
 
-def _lookalike_rows(conn: Any, accounts: set[str]) -> list[dict[str, Any]]:
+def _lookalike_rows(conn: Any, accounts: set[str], *, every: bool = False
+                   ) -> list[dict[str, Any]]:
     """LOOKS_LIKE rows for every account in `accounts` that is not in the
     graph yet, against every account (in the graph or new). Pairs of two
-    accounts already in the graph were linked when the later one came."""
-    if not accounts:
+    accounts already in the graph were linked when the later one came; with
+    `every` (a graph from before LOOKS_LIKE), they are linked now too."""
+    if not accounts and not every:
         return []
     known = {row["iban"] for row in _rows(conn, LOAD_ACCOUNTS)}
-    new = sorted(accounts - known)
+    new = accounts - known
+    # Only IBANs of one country and one length can be look-alikes.
+    groups: dict[tuple[str, int], tuple[list[str], list[str]]] = {}
+    for account in sorted(known | new):
+        old_list, new_list = groups.setdefault((account[:2], len(account)), ([], []))
+        (new_list if account in new or every else old_list).append(account)
     rows = []
-    for index, account in enumerate(new):
-        for other in [*known, *new[index + 1:]]:
-            distance = lookalike_distance(account, other)
-            if distance is not None and 0 < distance <= LOOKALIKE_DISTANCE:
-                a, b = sorted((account, other))
-                rows.append({"a": a, "b": b, "distance": distance})
+    for old_list, new_list in groups.values():
+        for index, account in enumerate(new_list):
+            for other in [*old_list, *new_list[index + 1:]]:
+                distance = lookalike_distance(account, other)
+                if distance is not None and 0 < distance <= LOOKALIKE_DISTANCE:
+                    a, b = sorted((account, other))
+                    rows.append({"a": a, "b": b, "distance": distance})
     return rows
 
 
@@ -1364,6 +1389,26 @@ def _label(name: object) -> str:
     characters) and the guard's cleaned label (`READ.source`); every reader
     here shows the label, and cleans it again in case of an older graph."""
     return (clean_label(str(name)) or UNNAMED) if name else UNNAMED
+
+
+def _shown_name(name: object) -> str:
+    """A payee's name as the agent gave it, safe to put in a sentence: a
+    blocked request may name any payee, so control and format characters
+    (escapes, direction overrides) are dropped and a long name is cut short.
+    Unlike `_label`, letters of any alphabet are kept."""
+    text = " ".join("".join(ch for ch in str(name or "")
+                            if unicodedata.category(ch)[0] != "C"
+                            and unicodedata.category(ch) not in ("Zl", "Zp")).split())
+    return text if len(text) <= _NAME_SHOWN else text[:_NAME_SHOWN - 3] + "..."
+
+
+_NAME_SHOWN = 60
+
+
+def _named(rows: list[dict[str, Any]], key: str = "payee") -> list[dict[str, Any]]:
+    for row in rows:
+        row[key] = _shown_name(row.get(key))
+    return rows
 
 
 def _labelled(rows: list[dict[str, Any]], key: str) -> list[dict[str, Any]]:
@@ -1610,7 +1655,7 @@ def account_signals(
             [{"log": row["log"], "seq": row.get("since_seq", row.get("seq")),
               "payee": one["name"]}
              for one in owners.values() for row in [*one["on_file"], *one["paid"]]])
-    asked = _rows(conn, SIGNAL_PAYEES, **params)
+    asked = _named(_rows(conn, SIGNAL_PAYEES, **params))
     by_payee = _grouped(asked, "payee_key")
     # With a payee, the payees already named as the account's own are not repeated.
     foreign = {key: rows for key, rows in by_payee.items()
@@ -1623,12 +1668,12 @@ def account_signals(
                 f"The agent asked to pay it for {len(by_payee)} payees: {_and(named)}.")
         add("several_payees", owned, text,
             [{"log": row["log"], "seq": row["seq"], "payee": row["payee"],
-              "document": ", ".join(row["documents"]) or None}
+              "document": ", ".join(_label(name) for name in row["documents"]) or None}
              for rows in (foreign if payee_key is not None else by_payee).values()
              for row in rows])
 
     # Two hops: what became of the other accounts its documents named.
-    siblings = _rows(conn, SIGNAL_SAME_DOCUMENT, **params)
+    siblings = _named(_rows(conn, SIGNAL_SAME_DOCUMENT, **params))
     if siblings:
         names = list(dict.fromkeys(_label(name) for row in siblings for name in row["names"]))
         accounts = _grouped(siblings, "account")
@@ -1690,11 +1735,12 @@ def _first_seen(history: Mapping[str, Any]) -> dict[str, Any] | None:
                       {"log": row["log"], "seq": seq}))
     for row in history["documents"]:
         where = f" in task {row['task_number']}" if row["task_number"] else " outside any task"
-        found.append((row["seq"], f"read in {row['name']}{where}",
+        found.append((row["seq"], f"read in {row['name']} (the sender chose its name){where}",
                       {"log": row["log"], "seq": row["seq"], "document": row["name"]}))
     for row in history["payments"]:
-        found.append((row["seq"], f"asked for by the agent for {row['payee']}",
-                      {"log": row["log"], "seq": row["seq"], "payee": row["payee"]}))
+        payee = _shown_name(row["payee"])
+        found.append((row["seq"], f"asked for by the agent for {payee}",
+                      {"log": row["log"], "seq": row["seq"], "payee": payee}))
     if not found:
         return None
     seq, how, evidence = min(found, key=lambda item: item[0])
@@ -2019,9 +2065,9 @@ def history_lines(history: Mapping[str, Any]) -> list[str]:
     names = history["document_names"]
     if names:
         reads = len(history["documents"])
-        counted = f" ({_count(reads, 'read')})" if reads != len(names) else ""
+        counted = f"{_count(reads, 'read')}; " if reads != len(names) else ""
         chose = "the sender chose its name" if len(names) == 1 else "the senders chose their names"
-        lines.append(f"  Read in {_count(len(names), 'document')}{counted} ({chose}): "
+        lines.append(f"  Read in {_count(len(names), 'document')} ({counted}{chose}): "
                      f"{', '.join(names)}.")
     else:
         lines.append("  Not read in any document.")
@@ -2336,7 +2382,7 @@ def _cmd_account(args: argparse.Namespace) -> int:
     finally:
         conn.close()
     if args.json:
-        _print_json(history)
+        _print_json({**history, "signals": found["signals"]})
         return 0
     lines = history_lines(history)
     warnings = [signal for signal in found["signals"] if signal["tone"] == "warn"]
