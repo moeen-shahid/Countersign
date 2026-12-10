@@ -102,7 +102,7 @@
 .mk-approved path { fill: var(--accent); }
 .mk-removed path { fill: var(--muted); }
 
-.edge-label { font-size: 9.5px; font-weight: 700; letter-spacing: 0.03em; paint-order: stroke; stroke: var(--bg); stroke-width: 4px; stroke-linejoin: round; pointer-events: none; }
+.edge-label { font-size: 9px; font-weight: 700; letter-spacing: 0.01em; paint-order: stroke; stroke: var(--bg); stroke-width: 4px; stroke-linejoin: round; pointer-events: none; }
 .edge-label.m-trusted { fill: var(--allow); }
 .edge-label.m-document { fill: var(--hold); }
 .edge-label.m-rejected { fill: var(--block); }

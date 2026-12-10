@@ -112,7 +112,7 @@ const STATUS_CLASS = {
 
 const W = 168; /* node card */
 const H = 42;
-const GAP_X = 56;
+const GAP_X = 66; /* wide enough for a relationship name between two columns */
 const GAP_Y = 14;
 const PAD = 16;
 const HEAD = 28; /* column titles */
@@ -463,7 +463,7 @@ function drawGraph() {
     if (e.why && G.why && NAMED.has(e.type)) {
       /* Two names in one gap at about the same height are moved apart. */
       let y = p.my - 4;
-      while (placed.some((q) => Math.abs(q.x - p.mx) < 70 && Math.abs(q.y - y) < 11)) y += 11;
+      while (placed.some((q) => Math.abs(q.x - p.mx) < 70 && Math.abs(q.y - y) < 12)) y += 12;
       placed.push({ x: p.mx, y });
       labelLayer.append(sv("text", { class: "edge-label m-" + e.meaning, x: p.mx, y, "text-anchor": "middle" }, e.label));
     }

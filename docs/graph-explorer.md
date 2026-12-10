@@ -9,7 +9,10 @@ time a person rejected it, with the payee each rejection was about.
 
 It is context for the person deciding a hold, like the Connections panel.
 The guard never reads the graph, and nothing on the page can approve, allow
-or change a payment. Every query the page runs is a read (`MATCH`); the
+or change a payment. Every query the page runs is a read (`MATCH`), and the
+page never writes the audit log, the vendor file or a hold. The one file it
+writes is the derived graph of a live database, which is brought up to date
+from the audit log before it is read, as the Connections panel does. The
 paying agent has no graph tool and never sees the page.
 
 ## Why it matters
@@ -60,16 +63,21 @@ There are three graphs to pick from at the top:
   to date with the log first, as the Connections panel does.
 * **Benchmark graph**: the committed graph of all 189 scenarios
   (`graph/countersign.rl`, or `$COUNTERSIGN_GRAPH`). It is opened read-only.
+  The relative path is looked for from the directory the console was started
+  in, then in the checkout the `countersign` package is in. With an installed
+  package and no checkout, set `$COUNTERSIGN_GRAPH` to the file.
 
 On the picture:
 
 * Columns, left to right: Task, Document, Account, Payment, Payee and vendor
   file, Person and rule. The layout is fixed for the same graph, so two
   screenshots of the same view match.
-* Each kind of node has its own shape and colour: a square for a task, a
-  page for a document, a hexagon for an account, a diamond for a payment
-  (amber held, green paid, red rejected or blocked, outlined otherwise), a
-  folder for a payee, a figure for a person, an octagon for a rule.
+* Every node is a card with a coloured bar and an icon. Each kind has its
+  own icon and colour: a square for a task, a page for a document, a hexagon
+  for an account, a diamond for a payment (amber held, green paid, red
+  rejected or blocked, outlined otherwise), a folder for a payee, a figure
+  for a person, an octagon for a rule. A payment's card is also tinted by its
+  status.
 * Lines are coloured by what they mean: green a trusted origin (on file, or
   given to pay in the user's own instruction), amber read in a document, red
   rejected by a person. Hover a line to see its relationship and what it

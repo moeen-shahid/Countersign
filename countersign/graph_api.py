@@ -2,10 +2,13 @@
 
 The console's /graph page draws the graph that `graph` projects from the
 audit log, so a person can see where an account came from instead of reading
-about it. This module answers the page's JSON calls. It only reads: every
-query here is a MATCH, and nothing a person does on the page writes to the
-graph, the audit log or the vendor file. The paying agent has no part in it;
-it reaches Countersign only through the MCP tools, which have no graph tool.
+about it. This module answers the page's JSON calls. Every query here is a
+MATCH, and nothing a person does on the page writes to the audit log, the
+vendor file or a hold. One file is written: with `source=live`, the derived
+graph beside the database is first brought up to date from the audit log
+(`graph.project`), as the Connections panel does. The paying agent has no
+part in it; it reaches Countersign only through the MCP tools, which have no
+graph tool.
 
 Like the Connections panel, what the page shows is context for the person
 deciding a hold. The guard never reads the graph, and nothing here can
@@ -22,6 +25,8 @@ Three graphs can be explored (`source`):
   console's graph lock, as `dashboard.live_connections` does.
 * `benchmark`: the committed graph of every benchmark scenario
   (`graph.default_graph()`, normally graph/countersign.rl), opened read-only.
+  The default relative path is tried from the working directory, then from
+  the checkout this package is in (`benchmark_graph`).
 
 A Relate connection is thread-affine, so each call opens its connection,
 uses it and closes it in the request's own thread (`_opened`).
@@ -147,7 +152,7 @@ def _connection(app: Any, source: str) -> Iterator[tuple[Any, str | None]]:
             finally:
                 conn.close()
     else:
-        path = graph.default_graph()
+        path = benchmark_graph()
         if not os.path.isfile(path):
             raise ApiError(404, f"There is no benchmark graph at {path}. Build it with: "
                                 "countersign graph benchmark")
@@ -156,6 +161,17 @@ def _connection(app: Any, source: str) -> Iterator[tuple[Any, str | None]]:
             yield conn, None
         finally:
             conn.close()
+
+
+def benchmark_graph() -> str:
+    """The benchmark graph's path. `graph.default_graph()` is relative to the
+    working directory unless $COUNTERSIGN_GRAPH says otherwise; a console
+    started elsewhere finds the committed graph beside its own package."""
+    path = graph.default_graph()
+    if os.path.isabs(path) or os.path.isfile(path):
+        return path
+    beside = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), path)
+    return beside if os.path.isfile(beside) else path
 
 
 def _open_or_refuse(path: str, *, read_only: bool) -> Any:
@@ -181,7 +197,24 @@ def _lab_log(app: Any) -> tuple[list[Any], Any]:
 def _rows(conn: Any, cypher: str, **params: Any) -> list[dict[str, Any]]:
     cur = conn.cursor()
     cur.execute(cypher, params)
-    return [{key: graph._plain(value) for key, value in row.items()} for row in cur.data()]
+    return [{key: _plain(value) for key, value in row.items()} for row in cur.data()]
+
+
+def _plain(value: Any) -> Any:
+    """Nodes and relationships in a result as maps, so the answer is JSON.
+    (The same as graph.py's own helper; kept here so this module depends only on
+    graph.py's public functions.)"""
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _plain(v) for k, v in value.items()}
+    if hasattr(value, "labels") and hasattr(value, "properties"):
+        return {"labels": sorted(value.labels), **_plain(dict(value.properties))}
+    if hasattr(value, "type") and hasattr(value, "properties"):
+        return {"type": value.type, **_plain(dict(value.properties))}
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
 
 
 # --- nodes and relationships as the page draws them ---------------------------------------
@@ -282,7 +315,7 @@ def edge_view(kind: str, start: str, end: str, props: Mapping[str, Any]) -> dict
                     f"{props.get('read_seq')}). A document is untrusted: its sender chose it.")
     elif kind == "READ":
         meaning = DOCUMENT
-        text = f"Read{at} as {props.get('name')!s}."
+        text = f"Read{at} as {doc_name(props.get('name'))}."
     elif kind == "MENTIONS":
         meaning, text = DOCUMENT, "The document's text contains this account."
     elif kind == "REJECTED":
@@ -410,7 +443,7 @@ def meta(app: Any) -> dict[str, Any]:
         lab_note = f"{lab.scenario.id}: {lab.scenario.title}" + (
             f" (holds: {approver} approver)" if isinstance(approver, str) and approver != "none"
             else "")
-    bench = graph.default_graph()
+    bench = benchmark_graph()
     return {
         "available": graph.available(),
         "hint": None if graph.available() else (
@@ -565,7 +598,8 @@ RETURN id(a) AS account
 # Every earlier time a person rejected a payment to this account in the same
 # log, with the payee that payment was for. A rejection with wrong = 'account'
 # says the account was not that payee's, so it is counted for this payee only
-# when the payee is the same.
+# when the payee is the same. (graph.account_history's decisions do not carry
+# the payee each rejection was for, so the why picture asks here instead.)
 WHY_REJECTIONS = """
 MATCH (p:Payment {key: $key})-[:TO]->(a:Account)<-[:TO]-(q:Payment)<-[r:REJECTED]-(who:Person)
 WHERE q.log = p.log AND q.key <> p.key AND r.seq < p.seq
