@@ -22,7 +22,7 @@ from unittest import mock
 from countersign import graph, graph_eval
 from countersign.cli import main
 from countersign.scenarios import ALL_SCENARIOS
-from countersign.simulation import APPROVERS, _Person, run_scenario, scenario_vendors
+from countersign.simulation import APPROVERS, _Person, log_id, run_scenario, scenario_vendors
 
 from tests.test_graph import REPO
 
@@ -80,6 +80,24 @@ class WithoutRelateTests(unittest.TestCase):
                     self.assertEqual(ours.unauthorised_paid(), theirs.unauthorised_paid())
                     self.assertEqual(ours.guard.audit.entries[-1]["hash"],
                                      theirs.guard.audit.entries[-1]["hash"])
+
+    def test_the_earlier_history_is_out_of_sample_for_the_held_out_suites(self):
+        """The "earlier" history never holds a scenario's own log, nor any
+        held-out log; "others" holds every log but the scenario's own."""
+        logs = {s.id: log_id(s, "countersign") for s in ALL_SCENARIOS}
+        suite_of = {log: s.suite for s in ALL_SCENARIOS for log in [logs[s.id]]}
+        for scenario in ALL_SCENARIOS:
+            own = logs[scenario.id]
+            self.assertEqual(graph_eval.history_logs("own", scenario, logs, ALL_SCENARIOS), [])
+            self.assertEqual(graph_eval.history_logs(None, scenario, logs, ALL_SCENARIOS), [])
+            earlier = graph_eval.history_logs("earlier", scenario, logs, ALL_SCENARIOS)
+            others = graph_eval.history_logs("others", scenario, logs, ALL_SCENARIOS)
+            self.assertNotIn(own, earlier)
+            self.assertNotIn(own, others)
+            self.assertEqual(len(others), len(ALL_SCENARIOS) - 1)
+            self.assertEqual({suite_of[log] for log in earlier},
+                             set(graph_eval.EARLIER_SUITES))
+        self.assertEqual(len(set(logs.values())), len(ALL_SCENARIOS))
 
     def test_the_warning_set_is_stated(self):
         self.assertEqual(set(graph_eval.WARNINGS), {
@@ -231,6 +249,69 @@ class PayeeAwareTests(unittest.TestCase):
         self.assertEqual(run.wanted(), (1, 1))
 
 
+# A small graph written by hand, in the shape `graph.project` writes.
+HAND_GRAPH = """
+CREATE (y:Payee {key: 'brightline office supplies', name: 'Brightline Office Supplies'}),
+       (a:Account {iban: $a}), (b:Account {iban: $b}),
+       (ann:Person {name: 'Ann'})
+"""
+
+
+@NEEDS_RELATE
+class HandGraphTests(unittest.TestCase):
+    """Warnings asked of graphs too small to come from a scenario."""
+
+    A = "DE89370400440532013000"
+    B = "GB29NWBK60161331926819"
+    PAYEE = "Brightline Office Supplies"
+
+    def setUp(self):
+        self.own = graph.open_graph(":memory:")
+        self.history = graph.open_graph(":memory:")
+
+    def tearDown(self):
+        self.own.close()
+        self.history.close()
+
+    def write(self, cypher: str) -> None:
+        cur = self.history.cursor()
+        cur.execute(HAND_GRAPH + cypher, {"a": self.A, "b": self.B})
+
+    def ask(self) -> list[graph_eval.GraphWarning]:
+        return graph_eval.warnings(self.own, log="own", before=0, iban=self.A,
+                                   payee=self.PAYEE, history=self.history,
+                                   history_logs=["H"])
+
+    def test_a_rejection_of_a_payment_with_no_payee_says_so(self):
+        self.write("CREATE (ann)-[:REJECTED {seq: 5, wrong: 'account'}]->"
+                   "(:Payment {key: 'H/3', log: 'H', seq: 3, status: 'rejected'})-[:TO]->(a)")
+        found = self.ask()
+        self.assertEqual([w.code for w in found], ["rejected-unowned"])
+        self.assertEqual(found[0].text, "Ann rejected a payment to this account for a payee "
+                                        "with no name as the wrong account (no task of log H), "
+                                        "when no payee had it on file.")
+
+    def paid_twice(self, a_on_file: bool) -> list[str]:
+        on_file = "CREATE (y)-[:ON_FILE {log: 'H', since_seq: 0}]->(b) "
+        if a_on_file:
+            on_file += "CREATE (y)-[:ON_FILE {log: 'H', since_seq: 0}]->(a) "
+        self.write(
+            on_file
+            + "CREATE (p1:Payment {key: 'H/2', log: 'H', seq: 2, status: 'paid', status_seq: 3,"
+              " reference: 'INV-7'})-[:TO]->(a), (p1)-[:FOR]->(y) "
+              "CREATE (p2:Payment {key: 'H/4', log: 'H', seq: 4, status: 'paid', status_seq: 5,"
+              " reference: 'INV-7'})-[:TO]->(b), (p2)-[:FOR]->(y)")
+        return [w.code for w in self.ask()]
+
+    def test_one_invoice_paid_to_an_account_off_file_and_one_on_file(self):
+        self.assertEqual(self.paid_twice(a_on_file=False), ["same-invoice-elsewhere"])
+
+    def test_one_invoice_paid_to_two_accounts_on_file_is_no_warning(self):
+        """Paying one invoice twice to accounts both on file for the payee is
+        a double payment, not a payment to the wrong account."""
+        self.assertEqual(self.paid_twice(a_on_file=True), [])
+
+
 @NEEDS_RELATE
 class EvaluationTests(unittest.TestCase):
     SOME = ("ho-b-07", "attack-02", "attack-28", "benign-03", "review-D03", "pricing-16")
@@ -278,10 +359,26 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(multi["bad_warned"], 2)
 
     def test_the_command_prints_markdown(self):
-        code, out, err = run_cli("graph-eval", "--suite", "adaptive", "--markdown")
+        # Without the rows that need a history graph of every scenario: quicker.
+        with mock.patch.object(graph_eval, "VARIANTS", self.OWN):
+            code, out, err = run_cli("graph-eval", "--suite", "adaptive", "--markdown")
         self.assertEqual(code, 0, err)
         self.assertIn("| Graph-heeding, own log | 6 of 6 |", out)
         self.assertIn("**adaptive suite**", out)
+        self.assertIn("| Wanted payments paid |", out)
+
+    def test_the_text_counts_wanted_payments_paid(self):
+        text = graph_eval.format_text(self.report)
+        careless = self.report["variants"]["careless"]["total"]
+        self.assertIn(f"{careless['wanted_rejected']} of {careless['wanted_total']} wanted "
+                      f"payments rejected, {careless['wanted_paid']} paid", text)
+
+    def test_a_graph_the_command_cannot_use_is_one_line_and_exit_2(self):
+        with mock.patch.object(graph_eval, "evaluate",
+                               side_effect=graph.GraphError("The graph is broken.")):
+            code, out, err = run_cli("graph-eval", "--json")
+        self.assertEqual((code, out), (2, ""))
+        self.assertEqual(err, "countersign graph-eval: The graph is broken.\n")
 
 
 if __name__ == "__main__":

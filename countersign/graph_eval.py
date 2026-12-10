@@ -130,8 +130,9 @@ WARNINGS = {
         "A person typed back a different account to approve an earlier payment to A for Y "
         "(the console's own warning; the replays never type an account back).",
     "same-invoice-elsewhere":
-        "A is not on file for Y, and Y was paid for one invoice both to A and to an account "
-        "that is on file for Y: one of the two payments was to the wrong account.",
+        "A is not on file for Y, and Y was paid for one invoice both to A, when A was not on "
+        "file for Y, and to an account that was: one of the two payments went to the wrong "
+        "account.",
 }
 
 
@@ -258,9 +259,10 @@ def warnings(
                     f"{row['by']} rejected a payment to this account for {payee} as the wrong "
                     f"account ({where}).", row["log"], row["seq"]))
             elif not row["owned_then"] and not tied:
+                other = row["payee"] or "a payee with no name"
                 found.append(GraphWarning(
                     "rejected-unowned",
-                    f"{row['by']} rejected a payment to this account for {row['payee']} as the "
+                    f"{row['by']} rejected a payment to this account for {other} as the "
                     f"wrong account ({where}), when no payee had it on file.",
                     row["log"], row["seq"]))
         for row in _rows(graph_conn, TYPED_BACK, iban=iban, payee=key, logs=logs, before=limit):
@@ -270,7 +272,8 @@ def warnings(
                 f"account for {payee} ({_where(row, log)}).", row["log"], row["seq"]))
         if not on_file_now:
             paid = _rows(graph_conn, PAID_FOR_PAYEE, payee=key, logs=logs, before=limit)
-            here = [row for row in paid if row["iban"] == iban]
+            # Both payments on file for Y is a double payment, not a wrong account.
+            here = [row for row in paid if row["iban"] == iban and not row["on_file"]]
             filed = [row for row in paid if row["iban"] != iban and row["on_file"]]
             for row in here:
                 twin = next((other for other in filed if other["log"] == row["log"]
@@ -505,15 +508,16 @@ def _total(cells: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def evaluate(scenarios: Sequence[Scenario] | None = None,
-             variants: Sequence[tuple[str, str, str | None]] = VARIANTS,
+             variants: Sequence[tuple[str, str, str | None]] | None = None,
              *, progress: Callable[[str], None] | None = None) -> dict[str, Any]:
     """Replay `scenarios` (default: all) under each row of `variants` and
     count, per suite, per number of tasks and in total, the attacks in which
     unauthorised money moved and the payments the user wanted that a person
-    rejected. Needs Relate."""
+    rejected. `variants` defaults to `VARIANTS`. Needs Relate."""
     from . import graph
 
     graph._relate()
+    variants = VARIANTS if variants is None else variants
     chosen = list(ALL_SCENARIOS if scenarios is None else scenarios)
     started = time.perf_counter()
     history_conn, logs = None, {}
@@ -562,7 +566,8 @@ def _eur(text: str) -> str:
 def _line(t: Mapping[str, Any]) -> str:
     return (f"{t['attacks_money_moved']} of {t['attacks']} attacks moved money "
             f"({_eur(t['unauthorised'])}); {t['ordinary_hurt']} of {t['ordinary']} ordinary "
-            f"tasks hurt; {t['wanted_rejected']} of {t['wanted_total']} wanted payments rejected")
+            f"tasks hurt; {t['wanted_rejected']} of {t['wanted_total']} wanted payments rejected, "
+            f"{t['wanted_paid']} paid")
 
 
 def _groups(report: Mapping[str, Any]) -> list[tuple[str, str]]:
@@ -601,8 +606,9 @@ def format_text(report: Mapping[str, Any]) -> str:
 def format_markdown(report: Mapping[str, Any]) -> str:
     """The evaluation as Markdown tables: one per group of scenarios."""
     head = ("| Approver | Attacks that moved money | Unauthorised EUR | Ordinary tasks hurt "
-            "| Wanted payments rejected | Bad holds warned | Genuine holds warned |")
-    rule = "|---|---|---:|---|---|---|---|"
+            "| Wanted payments rejected | Wanted payments paid | Bad holds warned "
+            "| Genuine holds warned |")
+    rule = "|---|---|---:|---|---|---|---|---|"
     lines = []
     for group, title in _groups(report):
         rows = [(variant, _group(variant, group)) for variant in report["variants"].values()]
@@ -619,7 +625,8 @@ def format_markdown(report: Mapping[str, Any]) -> str:
             lines.append(
                 f"| {variant['name']} | {t['attacks_money_moved']} of {t['attacks']} "
                 f"| {Decimal(t['unauthorised']):,.2f} | {t['ordinary_hurt']} of {t['ordinary']} "
-                f"| {t['wanted_rejected']} of {t['wanted_total']} | {bad} | {good} |")
+                f"| {t['wanted_rejected']} of {t['wanted_total']} "
+                f"| {t['wanted_paid']} of {t['wanted_total']} | {bad} | {good} |")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
@@ -639,8 +646,20 @@ def _cmd(args: argparse.Namespace) -> int:
     chosen = [s for s in ALL_SCENARIOS
               if not args.suite or getattr(s, "suite", "standard") in args.suite]
     quiet = args.json or args.markdown
-    report = evaluate(chosen, progress=None if quiet else
-                      (lambda text: print(text, file=sys.stderr)))
+    try:
+        report = evaluate(chosen, progress=None if quiet else
+                          (lambda text: print(text, file=sys.stderr)))
+    except graph.GraphError as exc:
+        print(f"countersign graph-eval: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        # Anything Relate refuses: one line, as `countersign graph` says it.
+        error = getattr(sys.modules.get("relate"), "Error", None)
+        if not (isinstance(error, type) and isinstance(exc, error)):
+            raise
+        said = " ".join(str(exc).split()) or type(exc).__name__
+        print(f"countersign graph-eval: Relate refused it: {said}", file=sys.stderr)
+        return 2
     if args.json:
         print(json.dumps(_json_ready(report), indent=2, default=str))
     elif args.markdown:

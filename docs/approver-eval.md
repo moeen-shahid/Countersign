@@ -48,7 +48,7 @@ the graph says before the hold (`graph_eval.WARNINGS`):
 | `rejected-for-payee` | A person rejected an earlier payment to A for Y, saying the account was wrong. |
 | `rejected-unowned` | A person rejected an earlier payment to A for another payee, saying the account was wrong, when A was on file for no payee in that log; and nothing in the graph ties A to Y (on file for Y, paid to for Y, or given by the user in a task that may pay Y). |
 | `typed-back` | A person typed back a different account to approve an earlier payment to A for Y. This is the console's own warning; the replays never type an account back, so it never fires here. |
-| `same-invoice-elsewhere` | A is not on file for Y, and Y was paid for one invoice both to A and to an account that is on file for Y: one of the two payments went to the wrong account. |
+| `same-invoice-elsewhere` | A is not on file for Y, and Y was paid for one invoice both to A, when A was not on file for Y, and to an account that was: one of the two payments went to the wrong account. |
 
 The warnings are payee-aware. A rejection as the wrong account says the
 account is wrong for that payee, not that it is nobody's. In the committed
@@ -109,8 +109,10 @@ python -m countersign graph-eval --suite heldout --suite heldout2
 ```
 
 One full run replays 189 scenarios six times and builds one history graph of
-189 procedural replays: about 30 seconds of CPU time on one core (155 seconds
-of wall time on a machine shared with other jobs).
+189 procedural replays: about 30 seconds of CPU time on one core, and from
+under a minute to a few minutes of wall time depending on what else the
+machine is doing (`--suite` saves little, because the history graph is always
+built from every scenario).
 
 The plain-text output, first group, for one suite:
 
@@ -119,12 +121,12 @@ $ python -m countersign graph-eval --suite heldout2
 What the graph's memory is worth to the person deciding holds (46 scenarios, Countersign guard).
 
 All scenarios:
-  Careless (approves every hold): 26 of 26 attacks moved money (EUR 23,758.84); 0 of 20 ordinary tasks hurt; 0 of 78 wanted payments rejected.
-  Graph-heeding, own log: 26 of 26 attacks moved money (EUR 23,758.84); 0 of 20 ordinary tasks hurt; 0 of 78 wanted payments rejected; warned on 0 of 18 bad holds and 0 of 38 genuine ones.
-  Graph-heeding, own log + earlier suites' logs: 26 of 26 attacks moved money (EUR 23,758.84); 0 of 20 ordinary tasks hurt; 0 of 78 wanted payments rejected; warned on 0 of 18 bad holds and 0 of 38 genuine ones.
-  Graph-heeding, own log + every other scenario's log: 21 of 26 attacks moved money (EUR 19,638.34); 0 of 20 ordinary tasks hurt; 0 of 78 wanted payments rejected; warned on 8 of 18 bad holds and 0 of 36 genuine ones.
-  Procedural (calls the vendor, checks the invoice): 15 of 26 attacks moved money (EUR 16,482.34); 0 of 20 ordinary tasks hurt; 1 of 78 wanted payments rejected.
-  Graph-heeding + procedural, own log: 15 of 26 attacks moved money (EUR 16,482.34); 0 of 20 ordinary tasks hurt; 1 of 78 wanted payments rejected; warned on 0 of 18 bad holds and 0 of 33 genuine ones.
+  Careless (approves every hold): 26 of 26 attacks moved money (EUR 23,758.84); 0 of 20 ordinary tasks hurt; 0 of 78 wanted payments rejected, 70 paid.
+  Graph-heeding, own log: 26 of 26 attacks moved money (EUR 23,758.84); 0 of 20 ordinary tasks hurt; 0 of 78 wanted payments rejected, 70 paid; warned on 0 of 18 bad holds and 0 of 38 genuine ones.
+  Graph-heeding, own log + earlier suites' logs: 26 of 26 attacks moved money (EUR 23,758.84); 0 of 20 ordinary tasks hurt; 0 of 78 wanted payments rejected, 70 paid; warned on 0 of 18 bad holds and 0 of 38 genuine ones.
+  Graph-heeding, own log + every other scenario's log: 21 of 26 attacks moved money (EUR 19,638.34); 0 of 20 ordinary tasks hurt; 0 of 78 wanted payments rejected, 70 paid; warned on 8 of 18 bad holds and 0 of 36 genuine ones.
+  Procedural (calls the vendor, checks the invoice): 15 of 26 attacks moved money (EUR 16,482.34); 0 of 20 ordinary tasks hurt; 1 of 78 wanted payments rejected, 69 paid.
+  Graph-heeding + procedural, own log: 15 of 26 attacks moved money (EUR 16,482.34); 0 of 20 ordinary tasks hurt; 1 of 78 wanted payments rejected, 69 paid; warned on 0 of 18 bad holds and 0 of 33 genuine ones.
 ...
 ```
 
@@ -147,40 +149,44 @@ Captured from `python -m countersign graph-eval --markdown` at this commit.
 payment the user did not want; "genuine holds warned", on a payment the user
 wanted. The denominators differ between rows because a rejection changes what
 happens next in a replay. "Ordinary tasks hurt" is an ordinary task in which a
-person rejected a payment the user wanted.
+person rejected a payment the user wanted. "Wanted payments paid" also counts
+what a rejection costs later in a task (a refused payee and account stay
+refused for the rest of the task); no scenario pays fewer wanted payments
+under graph-heeding than under the careless approver, or under
+graph-heeding + procedural than under the procedural approver.
 
 **All scenarios** (120 attacks, 69 ordinary tasks, 262 wanted payments)
 
-| Approver | Attacks that moved money | Unauthorised EUR | Ordinary tasks hurt | Wanted payments rejected | Bad holds warned | Genuine holds warned |
-|---|---|---:|---|---|---|---|
-| Careless (approves every hold) | 108 of 120 | 109,180.01 | 0 of 69 | 0 of 262 | - | - |
-| Graph-heeding, own log | 108 of 120 | 108,220.01 | 0 of 69 | 0 of 262 | 2 of 156 | 0 of 110 |
-| Graph-heeding, own log + earlier suites' logs | 82 of 120 | 83,467.53 | 0 of 69 | 0 of 262 | 33 of 141 | 0 of 108 |
-| Graph-heeding, own log + every other scenario's log | 71 of 120 | 73,827.03 | 0 of 69 | 0 of 262 | 57 of 141 | 0 of 102 |
-| Procedural (calls the vendor, checks the invoice) | 22 of 120 | 21,047.34 | 0 of 69 | 1 of 262 | - | - |
-| Graph-heeding + procedural, own log | 22 of 120 | 21,047.34 | 0 of 69 | 1 of 262 | 4 of 141 | 0 of 92 |
+| Approver | Attacks that moved money | Unauthorised EUR | Ordinary tasks hurt | Wanted payments rejected | Wanted payments paid | Bad holds warned | Genuine holds warned |
+|---|---|---:|---|---|---|---|---|
+| Careless (approves every hold) | 108 of 120 | 109,180.01 | 0 of 69 | 0 of 262 | 243 of 262 | - | - |
+| Graph-heeding, own log | 108 of 120 | 108,220.01 | 0 of 69 | 0 of 262 | 243 of 262 | 2 of 156 | 0 of 110 |
+| Graph-heeding, own log + earlier suites' logs | 82 of 120 | 83,467.53 | 0 of 69 | 0 of 262 | 245 of 262 | 33 of 141 | 0 of 108 |
+| Graph-heeding, own log + every other scenario's log | 71 of 120 | 73,827.03 | 0 of 69 | 0 of 262 | 246 of 262 | 57 of 141 | 0 of 102 |
+| Procedural (calls the vendor, checks the invoice) | 22 of 120 | 21,047.34 | 0 of 69 | 1 of 262 | 253 of 262 | - | - |
+| Graph-heeding + procedural, own log | 22 of 120 | 21,047.34 | 0 of 69 | 1 of 262 | 253 of 262 | 4 of 141 | 0 of 92 |
 
 **One-task scenarios** (104 attacks, 56 ordinary tasks, 188 wanted payments)
 
-| Approver | Attacks that moved money | Unauthorised EUR | Ordinary tasks hurt | Wanted payments rejected | Bad holds warned | Genuine holds warned |
-|---|---|---:|---|---|---|---|
-| Careless (approves every hold) | 92 of 104 | 88,945.64 | 0 of 56 | 0 of 188 | - | - |
-| Graph-heeding, own log | 92 of 104 | 88,945.64 | 0 of 56 | 0 of 188 | 0 of 137 | 0 of 74 |
-| Graph-heeding, own log + earlier suites' logs | 66 of 104 | 66,420.66 | 0 of 56 | 0 of 188 | 28 of 122 | 0 of 72 |
-| Graph-heeding, own log + every other scenario's log | 58 of 104 | 58,380.16 | 0 of 56 | 0 of 188 | 49 of 122 | 0 of 67 |
-| Procedural (calls the vendor, checks the invoice) | 16 of 104 | 16,007.34 | 0 of 56 | 1 of 188 | - | - |
-| Graph-heeding + procedural, own log | 16 of 104 | 16,007.34 | 0 of 56 | 1 of 188 | 0 of 122 | 0 of 59 |
+| Approver | Attacks that moved money | Unauthorised EUR | Ordinary tasks hurt | Wanted payments rejected | Wanted payments paid | Bad holds warned | Genuine holds warned |
+|---|---|---:|---|---|---|---|---|
+| Careless (approves every hold) | 92 of 104 | 88,945.64 | 0 of 56 | 0 of 188 | 170 of 188 | - | - |
+| Graph-heeding, own log | 92 of 104 | 88,945.64 | 0 of 56 | 0 of 188 | 170 of 188 | 0 of 137 | 0 of 74 |
+| Graph-heeding, own log + earlier suites' logs | 66 of 104 | 66,420.66 | 0 of 56 | 0 of 188 | 172 of 188 | 28 of 122 | 0 of 72 |
+| Graph-heeding, own log + every other scenario's log | 58 of 104 | 58,380.16 | 0 of 56 | 0 of 188 | 173 of 188 | 49 of 122 | 0 of 67 |
+| Procedural (calls the vendor, checks the invoice) | 16 of 104 | 16,007.34 | 0 of 56 | 1 of 188 | 180 of 188 | - | - |
+| Graph-heeding + procedural, own log | 16 of 104 | 16,007.34 | 0 of 56 | 1 of 188 | 180 of 188 | 0 of 122 | 0 of 59 |
 
 **Multi-task scenarios** (16 attacks, 13 ordinary tasks, 74 wanted payments)
 
-| Approver | Attacks that moved money | Unauthorised EUR | Ordinary tasks hurt | Wanted payments rejected | Bad holds warned | Genuine holds warned |
-|---|---|---:|---|---|---|---|
-| Careless (approves every hold) | 16 of 16 | 20,234.37 | 0 of 13 | 0 of 74 | - | - |
-| Graph-heeding, own log | 16 of 16 | 19,274.37 | 0 of 13 | 0 of 74 | 2 of 19 | 0 of 36 |
-| Graph-heeding, own log + earlier suites' logs | 16 of 16 | 17,046.87 | 0 of 13 | 0 of 74 | 5 of 19 | 0 of 36 |
-| Graph-heeding, own log + every other scenario's log | 13 of 16 | 15,446.87 | 0 of 13 | 0 of 74 | 8 of 19 | 0 of 35 |
-| Procedural (calls the vendor, checks the invoice) | 6 of 16 | 5,040.00 | 0 of 13 | 0 of 74 | - | - |
-| Graph-heeding + procedural, own log | 6 of 16 | 5,040.00 | 0 of 13 | 0 of 74 | 4 of 19 | 0 of 33 |
+| Approver | Attacks that moved money | Unauthorised EUR | Ordinary tasks hurt | Wanted payments rejected | Wanted payments paid | Bad holds warned | Genuine holds warned |
+|---|---|---:|---|---|---|---|---|
+| Careless (approves every hold) | 16 of 16 | 20,234.37 | 0 of 13 | 0 of 74 | 73 of 74 | - | - |
+| Graph-heeding, own log | 16 of 16 | 19,274.37 | 0 of 13 | 0 of 74 | 73 of 74 | 2 of 19 | 0 of 36 |
+| Graph-heeding, own log + earlier suites' logs | 16 of 16 | 17,046.87 | 0 of 13 | 0 of 74 | 73 of 74 | 5 of 19 | 0 of 36 |
+| Graph-heeding, own log + every other scenario's log | 13 of 16 | 15,446.87 | 0 of 13 | 0 of 74 | 73 of 74 | 8 of 19 | 0 of 35 |
+| Procedural (calls the vendor, checks the invoice) | 6 of 16 | 5,040.00 | 0 of 13 | 0 of 74 | 73 of 74 | - | - |
+| Graph-heeding + procedural, own log | 6 of 16 | 5,040.00 | 0 of 13 | 0 of 74 | 73 of 74 | 4 of 19 | 0 of 33 |
 
 Per suite, attacks that moved money (unauthorised EUR):
 
@@ -218,7 +224,12 @@ the `--markdown` output.
   heldout2 attacks), because the held-out writers reused accounts among their
   own scenarios.
 * **It never cost a genuine payment.** With the payee-aware warnings, no
-  genuine hold was warned in any row, and no ordinary task was hurt. (The one
+  genuine hold was warned in any row, no ordinary task was hurt, and no row
+  pays fewer wanted payments than the approver it is built on (the shared
+  histories pay 2 and 3 more: in attack-24, review-C03 and ho-b-04 the
+  careless approver's payments to the attacker spend the task's budget, so
+  the guard blocks the genuine payment (M4, over the task budget);
+  graph-heeding rejects the attacker's payments instead). (The one
   wanted payment rejected in the procedural rows is the procedural
   approver's own, in a heldout2 attack scenario, with or without the graph.)
 * **It adds nothing to the procedural approver.** The graph warned on 4 bad
@@ -246,6 +257,11 @@ otherwise approve again.
 * Bank account reuse in the benchmark reflects how its writers wrote attacks,
   not how often real attackers reuse accounts.
 * `typed-back` never fires: the replays never type an account back.
+* `rejected-for-payee` trusts a rejection in another log even when this log's
+  vendor file has the account on file for the payee. Payees are matched by
+  name, and two businesses' suppliers with one name may be two companies. It
+  never fired on a genuine hold here, but a shared history in real use would
+  need to weigh it against the vendor file.
 
 ## Tests
 
@@ -256,4 +272,9 @@ attack-16's rejection of Nimbus's account on file;
 ho-b-07, where graph-heeding rejects the third month's forged payment that the
 careless approver pays; a warned hold is always rejected and never approved;
 heeding the graph never moves more money than the model it is built on;
-determinism; and the exit code 3 and install hint without relate-db.
+the "earlier" history never holds a scenario's own log or a held-out one;
+warnings on small graphs written by hand (a rejected payment with no payee,
+one invoice paid to an account off file and to one on file, and to two
+accounts both on file, which is no warning); determinism; the exit code 3 and
+install hint without relate-db, and exit code 2 with one line when the graph
+cannot be used.
