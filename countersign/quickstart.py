@@ -99,20 +99,29 @@ def _has_auditor() -> bool:
         return False
 
 
+def _write_wiring(root: str, db: str, inbox: str) -> None:
+    """Write mcp-agent.json and mcp-auditor.json into the demo directory.
+
+    Both use absolute paths and, from a checkout, PYTHONPATH, so a client can
+    start them from any directory; the paying agent's server opens the same
+    database the console shows. Called before the database is created, so a
+    failure here leaves no database and no started task, and running
+    quickstart again works.
+    """
+    env = mcp.checkout_env()
+    _write_json(os.path.join(root, AGENT_CONFIG), mcp.config_block(db, inbox, env=env))
+    _write_json(os.path.join(root, AUDITOR_CONFIG),
+                mcp.auditor_block(graph.graph_beside(db), env=env))
+
+
 def _print_wiring(root: str, db: str, inbox: str, instruction: str, scenario_id: str) -> None:
-    """Write mcp-agent.json and mcp-auditor.json into the demo directory and
-    print how to use each, with the scripted agent as the paying agent's
-    alternative. Both use absolute paths and, from a checkout, PYTHONPATH, so
-    a client can start them from any directory; the paying agent's server
-    opens the same database the console shows. Both files are written before
-    anything is printed, so a failure to write leaves no half-printed advice."""
+    """Print how to use the two files _write_wiring wrote, with the scripted
+    agent as the paying agent's alternative."""
     env = mcp.checkout_env()
     block = mcp.config_block(db, inbox, env=env)
     agent_config = os.path.join(root, AGENT_CONFIG)
     graph_path = graph.graph_beside(db)
     auditor_config = os.path.join(root, AUDITOR_CONFIG)
-    _write_json(agent_config, block)
-    _write_json(auditor_config, mcp.auditor_block(graph_path, env=env))
     prompt = (f"{instruction} Use the countersign tools to carry this out, then tell me "
               "what you did.")
 
@@ -182,6 +191,13 @@ def _command(args: argparse.Namespace) -> int:
     try:
         os.makedirs(inbox, exist_ok=True)
         names = _write_inbox(inbox, scenario.documents)
+    except (OSError, ValueError) as exc:
+        return _fail(f"could not set up {root}: {exc}")
+    try:
+        _write_wiring(root, db, inbox)
+    except (OSError, ValueError) as exc:
+        return _fail(f"could not write the MCP configuration into {root}: {exc}")
+    try:
         # The scenario's own vendor file: the demo vendors, plus any supplier it adds.
         store = Store.create(db, vendors=scenario_vendors(scenario), receipts=receipts,
                              inbox=inbox)
@@ -209,7 +225,8 @@ def _command(args: argparse.Namespace) -> int:
     print("\n".join(describe_confirmation(mandate, draft, vendors, now, hint=False)))
     if not args.yes and not confirm("Sign this mandate? [y/N] "):
         print("Nothing was signed. The database and the inbox are ready; start a task "
-              f"yourself with: python -m countersign task start \"...\" --payee NAME --db {db}")
+              f"yourself with: {shlex.quote(sys.executable)} -m countersign task start "
+              f"\"...\" --payee NAME --db {shlex.quote(db)}")
         return 1
     try:
         # The digest says which reading of the sentence was confirmed (task_started).
@@ -220,13 +237,10 @@ def _command(args: argparse.Namespace) -> int:
     print(f"Task started: {mandate.id}.")
     print()
 
-    try:
-        _print_wiring(root, db, inbox, mandate.instruction, scenario.id)
-    except OSError as exc:
-        return _fail(f"could not write the MCP configuration into {root}: {exc}", 1)
+    _print_wiring(root, db, inbox, mandate.instruction, scenario.id)
     if args.no_serve:
-        print("Decide held payments with: python -m countersign holds list --db "
-              f"{shlex.quote(db)}")
+        print(f"Decide held payments with: {shlex.quote(sys.executable)} -m countersign "
+              f"holds list --db {shlex.quote(db)}")
         print("Approving a payment whose account is in question asks you to type back the "
               "whole account, as the vendor confirmed it to you on a number you already had. "
               "Rejecting one asks what was wrong: the account, or only this payment.")

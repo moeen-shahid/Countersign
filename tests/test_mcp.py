@@ -1358,16 +1358,35 @@ class QuickstartWiringTests(unittest.TestCase):
         self.assertEqual(agent[1:], ["-m", "countersign", "agent", "--db", self.db,
                                      "--inbox", self.inbox, "--scenario", "attack-02"])
 
-    def test_nothing_is_printed_when_the_files_cannot_be_written(self):
+    def test_the_holds_command_uses_this_python_and_quotes_the_path(self):
+        (line,) = [line for line in self.out.splitlines()
+                   if line.startswith("Decide held payments with: ")]
+        parts = shlex.split(line[len("Decide held payments with: "):])
+        self.assertEqual(parts, [sys.executable, "-m", "countersign", "holds", "list",
+                                 "--db", self.db])
+
+    def test_nothing_is_started_when_the_files_cannot_be_written(self):
+        # The files are written before the database: a failure leaves no
+        # database and no task, prints no advice, and a second run works.
         with tempfile.TemporaryDirectory() as folder:
             root = os.path.join(folder, "demo")
-            os.makedirs(os.path.join(root, "mcp-auditor.json"))  # a directory: open() fails
+            blocker = os.path.join(root, "mcp-auditor.json")
+            os.makedirs(blocker)  # a directory: open() fails
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 code = cli.main(["quickstart", "--dir", root, "--no-serve", "--yes"])
-        self.assertEqual(code, 1)
-        self.assertIn("could not write the MCP configuration", err.getvalue())
-        self.assertNotIn("Connect the paying agent", out.getvalue())
+            self.assertEqual(code, 2)
+            self.assertIn("could not write the MCP configuration", err.getvalue())
+            self.assertEqual(out.getvalue(), "")
+            self.assertFalse(os.path.exists(os.path.join(root, "countersign.db")))
+
+            os.rmdir(blocker)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = cli.main(["quickstart", "--dir", root, "--no-serve", "--yes"])
+            self.assertEqual(code, 0)
+            self.assertIn("Connect the paying agent", out.getvalue())
+            self.assertIsNotNone(Store(os.path.join(root, "countersign.db")).mandate())
 
     def test_a_server_started_from_the_file_in_another_directory_drives_a_whole_task(self):
         """The written entry, started the way a client starts it (its command,
