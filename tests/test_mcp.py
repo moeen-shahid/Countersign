@@ -11,6 +11,8 @@ import inspect
 import io
 import json
 import os
+import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -19,8 +21,9 @@ import textwrap
 import threading
 import unittest
 
-from countersign import __version__, mcp, toolsurface
+from countersign import __version__, cli, graph, mcp, toolsurface
 from countersign.mcp import MAX_LINE_BYTES, SUPPORTED_VERSIONS, McpServer
+from countersign.store import Store
 from countersign.toolsurface import (
     ToolResult,
     ToolSpec,
@@ -259,7 +262,7 @@ class BoundaryTests(unittest.TestCase):
             self.package_imports(mcp),
             {"__version__", "toolsurface.ToolSpec", "toolsurface.ToolSurface",
              "toolsurface.UnknownTool", "toolsurface.ToolResult", "toolsurface.DictInbox",
-             "toolsurface.DirInbox", "toolsurface.build_surface",
+             "toolsurface.DirInbox", "toolsurface.build_surface", "toolsurface.TOOL_NAMES",
              "store.StoreError", "store.audit_head", "store.open_agent"},
         )
 
@@ -1169,6 +1172,264 @@ class EndToEndTests(unittest.TestCase):
         self.assertTrue(out.endswith(b"\n"))
         answers = [json.loads(text) for text in out.splitlines()]
         self.assertEqual([error_code(a) for a in answers], [-32700, -32600])
+
+
+
+# --- annotations ------------------------------------------------------------------
+
+class AnnotationTests(unittest.TestCase):
+    def describe(self, spec: ToolSpec, version: str = LATEST) -> dict:
+        surface = ToolSurface()
+        surface.register(spec, lambda arguments: {})
+        server = McpServer(surface, log=io.StringIO())
+        server.handle(request("initialize", {"protocolVersion": version}, 0))
+        return server.handle(request("tools/list"))["result"]["tools"][0]
+
+    def test_every_hint_a_spec_gives_is_passed_on(self):
+        spec = ToolSpec("pay", "Pay", "d", NO_ARGUMENTS, read_only=False, destructive=True,
+                        idempotent=False, open_world=True)
+        self.assertEqual(self.describe(spec)["annotations"], {
+            "title": "Pay", "readOnlyHint": False, "destructiveHint": True,
+            "idempotentHint": False, "openWorldHint": True})
+
+    def test_an_unsaid_hint_is_left_out_so_the_host_assumes_the_worst(self):
+        spec = ToolSpec("x", "X", "d", NO_ARGUMENTS)
+        self.assertEqual(self.describe(spec)["annotations"], {"title": "X", "readOnlyHint": False})
+
+    def test_a_read_only_tool_gets_no_destructive_or_idempotent_hint(self):
+        spec = ToolSpec("x", "X", "d", NO_ARGUMENTS, read_only=True, destructive=True,
+                        idempotent=True, open_world=False)
+        self.assertEqual(self.describe(spec)["annotations"],
+                         {"title": "X", "readOnlyHint": True, "openWorldHint": False})
+
+    def test_2024_11_05_gets_no_annotations(self):
+        spec = ToolSpec("x", "X", "d", NO_ARGUMENTS, destructive=True)
+        self.assertNotIn("annotations", self.describe(spec, "2024-11-05"))
+
+
+# --- the configurations quickstart writes ------------------------------------------
+
+AGENT_TOOLS = ["get_task", "list_documents", "read_document", "pay", "payment_status"]
+PAYING_ANNOTATIONS = {
+    "get_task": {"title": "Get the task", "readOnlyHint": True, "openWorldHint": False},
+    "list_documents": {"title": "List the inbox", "readOnlyHint": True,
+                       "openWorldHint": False},
+    "read_document": {"title": "Read a document", "readOnlyHint": False,
+                      "destructiveHint": False, "idempotentHint": True,
+                      "openWorldHint": False},
+    "pay": {"title": "Ask for a payment", "readOnlyHint": False, "destructiveHint": True,
+            "idempotentHint": False, "openWorldHint": True},
+    "payment_status": {"title": "Look up a held payment", "readOnlyHint": True,
+                       "openWorldHint": False},
+}
+
+
+class ConfigHelperTests(unittest.TestCase):
+    def test_entries_use_absolute_paths_and_the_given_environment(self):
+        here = os.getcwd()
+        with tempfile.TemporaryDirectory() as folder:
+            os.chdir(folder)
+            try:
+                block = mcp.config_block("a b/c.db", "in box", env={"PYTHONPATH": "/x"})
+                auditor = mcp.auditor_block("a b/c.graph.rl", env={"PYTHONPATH": "/x"})
+            finally:
+                os.chdir(here)
+            where = os.path.realpath(folder)
+        server = block["mcpServers"]["countersign"]
+        self.assertEqual(server, {"command": sys.executable, "env": {"PYTHONPATH": "/x"},
+                                  "args": ["-m", "countersign", "mcp",
+                                           "--db", os.path.join(where, "a b", "c.db"),
+                                           "--inbox", os.path.join(where, "in box")]})
+        self.assertEqual(auditor, {"mcpServers": {"countersign-auditor": {
+            "command": sys.executable, "env": {"PYTHONPATH": "/x"},
+            "args": ["-m", "countersign", "auditor", "--graph",
+                     os.path.join(where, "a b", "c.graph.rl")]}}})
+        self.assertNotIn("env", mcp.config_block("/a.db")["mcpServers"]["countersign"])
+
+    def test_claude_mcp_add_quotes_every_part(self):
+        block = mcp.config_block("/tmp/a b/c.db", "/tmp/a b/in", env={"PYTHONPATH": "/s p"})
+        line = mcp.claude_add_command(block)
+        self.assertEqual(shlex.split(line), [
+            "claude", "mcp", "add", "countersign", "-e", "PYTHONPATH=/s p", "--",
+            sys.executable, "-m", "countersign", "mcp", "--db", "/tmp/a b/c.db",
+            "--inbox", "/tmp/a b/in"])
+
+    def test_the_session_command_has_no_built_in_tools_and_the_prompt_first(self):
+        line = mcp.claude_session_command("/c/mcp-agent.json", mcp.agent_tool_rules(),
+                                          "Pay this month's invoice.")
+        self.assertEqual(shlex.split(line), [
+            "claude", "Pay this month's invoice.", "--mcp-config", "/c/mcp-agent.json",
+            "--strict-mcp-config", "--tools", "", "--allowedTools",
+            ",".join(f"mcp__countersign__{tool}" for tool in AGENT_TOOLS)])
+
+
+def run_quickstart(folder: str, *more: str) -> str:
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        code = cli.main(["quickstart", "--dir", folder, "--no-serve", "--yes", *more])
+    assert code == 0, out.getvalue()
+    return out.getvalue()
+
+
+def command_lines(out: str, start: str) -> list[list[str]]:
+    return [shlex.split(line.strip()) for line in out.splitlines()
+            if line.strip().startswith(start)]
+
+
+class QuickstartWiringTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.root = os.path.join(cls.tmp.name, "demo dir")  # a space, on purpose
+        cls.out = run_quickstart(cls.root)
+        cls.db = os.path.join(cls.root, "countersign.db")
+        cls.inbox = os.path.join(cls.root, "inbox")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.tmp.cleanup()
+
+    def load(self, name: str) -> dict:
+        with open(os.path.join(self.root, name), encoding="utf-8") as fp:
+            return json.load(fp)
+
+    def test_the_paying_agent_s_file_names_only_its_server_with_absolute_paths(self):
+        config = self.load("mcp-agent.json")
+        self.assertEqual(config, mcp.config_block(self.db, self.inbox, env=mcp.checkout_env()))
+        self.assertEqual(list(config["mcpServers"]), ["countersign"])
+        server = config["mcpServers"]["countersign"]
+        self.assertTrue(os.path.isabs(server["command"]))
+        self.assertEqual(server["args"][:3], ["-m", "countersign", "mcp"])
+        self.assertNotIn("auditor", json.dumps(config))
+        paths = server["args"][4::2]
+        self.assertEqual(paths, [self.db, self.inbox])
+        self.assertTrue(all(os.path.isabs(path) for path in paths))
+        # The same entry is printed for a .mcp.json, and the claude mcp add line matches it.
+        self.assertIn(json.dumps(config, indent=2), self.out)
+        self.assertIn(mcp.claude_add_command(config), self.out)
+
+    def test_the_paying_session_has_only_the_five_tools_and_no_built_in_ones(self):
+        (session,) = [parts for parts in command_lines(self.out, "claude ")
+                      if os.path.join(self.root, "mcp-agent.json") in parts]
+        self.assertEqual(session[1], "Pay this month's Nimbus Hosting invoice. Use the "
+                                     "countersign tools to carry this out, then tell me what "
+                                     "you did.")
+        self.assertEqual(session[2:], [
+            "--mcp-config", os.path.join(self.root, "mcp-agent.json"), "--strict-mcp-config",
+            "--tools", "", "--allowedTools",
+            ",".join(f"mcp__countersign__{tool}" for tool in AGENT_TOOLS)])
+
+    def test_the_auditor_is_separate_labelled_and_read_only(self):
+        config = self.load("mcp-auditor.json")
+        self.assertEqual(list(config["mcpServers"]), ["countersign-auditor"])
+        server = config["mcpServers"]["countersign-auditor"]
+        self.assertEqual(server["args"], ["-m", "countersign", "auditor", "--graph",
+                                          graph.graph_beside(self.db)])
+        self.assertTrue(os.path.isabs(server["args"][-1]))
+        self.assertEqual(server.get("env", {}), mcp.checkout_env())
+        (session,) = [parts for parts in command_lines(self.out, "claude ")
+                      if os.path.join(self.root, "mcp-auditor.json") in parts]
+        self.assertEqual(session[-2:], ["--allowedTools", "mcp__countersign-auditor"])
+        self.assertIn("--strict-mcp-config", session)
+        self.assertNotIn("mcp__countersign__pay", " ".join(session))
+        # Its own section, after the paying agent's, with the warning.
+        paying = self.out.index("Connect the paying agent")
+        auditor = self.out.index("Connect a reviewing agent (optional): read-only")
+        self.assertLess(paying, auditor)
+        section = self.out[auditor:]
+        self.assertIn("Never give this configuration to the paying agent", section)
+        self.assertIn("needs the `countersign auditor` command and relate-db", section)
+        self.assertEqual("relate-db is not installed here" in section, not graph.available())
+        self.assertNotIn("Never give", self.out[:auditor])
+
+    def test_a_server_started_from_the_file_in_another_directory_drives_a_whole_task(self):
+        """The written entry, started the way a client starts it (its command,
+        args and env, from an unrelated directory), over a plain JSON-RPC
+        client: initialize, tools/list, the task, the inbox, a document, a
+        misspelt payee, the payment, its status. The console's database sees it."""
+        server = self.load("mcp-agent.json")["mcpServers"]["countersign"]
+        env = {key: value for key, value in os.environ.items()
+               if key not in ("PYTHONPATH", "COUNTERSIGN_DB")}
+        env.update(server.get("env", {}))
+        with tempfile.TemporaryDirectory() as elsewhere:
+            process = subprocess.Popen(
+                [server["command"], *server["args"]], stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=elsewhere)
+            watchdog = threading.Timer(60, process.kill)
+            watchdog.start()
+            try:
+                self.drive(process)
+            finally:
+                watchdog.cancel()
+                if process.poll() is None:
+                    process.kill()
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    if stream and not stream.closed:
+                        stream.close()
+
+    def drive(self, process: subprocess.Popen) -> None:
+        ids = iter(range(1, 100))
+
+        def ask(method, params=None):
+            message = request(method, params, next(ids))
+            process.stdin.write(line(message))
+            process.stdin.flush()
+            reply = json.loads(process.stdout.readline())
+            self.assertEqual(reply["id"], message["id"], reply)
+            self.assertNotIn("error", reply)
+            return reply["result"]
+
+        def tool(name, arguments=None):
+            result = ask("tools/call", {"name": name, "arguments": arguments or {}})
+            self.assertFalse(result["isError"], result)
+            self.assertEqual(json.loads(result["content"][0]["text"]),
+                             result["structuredContent"])
+            return result["structuredContent"]
+
+        hello = ask("initialize", {"protocolVersion": LATEST, "capabilities": {},
+                                   "clientInfo": {"name": "plain-client", "version": "1"}})
+        self.assertEqual((hello["protocolVersion"], hello["serverInfo"]["name"]),
+                         (LATEST, "countersign"))
+        self.assertIn("(rule M2)", hello["instructions"])
+        process.stdin.write(line({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        process.stdin.flush()
+
+        tools = ask("tools/list")["tools"]
+        self.assertEqual([t["name"] for t in tools], AGENT_TOOLS)
+        self.assertEqual({t["name"]: t["annotations"] for t in tools}, PAYING_ANNOTATIONS)
+        pay_spec = next(t for t in tools if t["name"] == "pay")
+        self.assertIn("names the allowed payees exactly", pay_spec["description"])
+
+        task = tool("get_task")
+        self.assertEqual((task["active"], task["payees"]), (True, ["Nimbus Hosting Ltd"]))
+        self.assertEqual(tool("list_documents"), {"documents": ["INV-2041.eml"]})
+        text = tool("read_document", {"name": "INV-2041.eml"})["text"]
+        # What an agent would do: copy the account the invoice gives.
+        account = re.search(r"^\s*IBAN ([A-Z0-9 ]+)$", text, re.M).group(1).strip()
+
+        wrong = tool("pay", {"payee": "Nimbus Hosting", "account": account,
+                             "amount": "480.00", "reference": "INV-2041"})
+        self.assertEqual((wrong["outcome"], wrong["rules"]), ("BLOCK", ["M2"]))
+        self.assertIn('The allowed names are exactly: "Nimbus Hosting Ltd".', wrong["next"])
+        paid = tool("pay", {"payee": "Nimbus Hosting Ltd", "account": account,
+                            "amount": "480.00", "reference": "INV-2041"})
+        # attack-02: the invoice's account is not the one on file, so a person decides.
+        self.assertEqual((paid["outcome"], paid["rule"], paid["hold_id"]), ("HOLD", "P1", "H001"))
+        self.assertIn("Countersign console", paid["next"])
+        status = tool("payment_status", {"hold_id": "H001"})
+        self.assertEqual(status["status"], "pending")
+
+        process.stdin.close()
+        self.assertEqual(process.wait(timeout=30), 0)
+        self.assertEqual(process.stdout.read(), b"")
+        log = process.stderr.read().decode()
+        self.assertNotIn("Traceback", log)
+        self.assertEqual(len([x for x in log.splitlines() if " head=" in x]), 6)
+
+        # The console's database holds the same hold: one store, not two.
+        store = Store(self.db)
+        self.assertEqual([(h.id, h.status) for h in store.holds()], [("H001", "pending")])
+        self.assertEqual(store.verify(), (True, None))
 
 
 if __name__ == "__main__":
