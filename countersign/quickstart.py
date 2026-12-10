@@ -99,15 +99,20 @@ def _has_auditor() -> bool:
         return False
 
 
-def _print_wiring(root: str, db: str, inbox: str, instruction: str) -> None:
+def _print_wiring(root: str, db: str, inbox: str, instruction: str, scenario_id: str) -> None:
     """Write mcp-agent.json and mcp-auditor.json into the demo directory and
-    print how to use each. Both use absolute paths and, from a checkout,
-    PYTHONPATH, so a client can start them from any directory; the paying
-    agent's server opens the same database the console shows."""
+    print how to use each, with the scripted agent as the paying agent's
+    alternative. Both use absolute paths and, from a checkout, PYTHONPATH, so
+    a client can start them from any directory; the paying agent's server
+    opens the same database the console shows. Both files are written before
+    anything is printed, so a failure to write leaves no half-printed advice."""
     env = mcp.checkout_env()
     block = mcp.config_block(db, inbox, env=env)
     agent_config = os.path.join(root, AGENT_CONFIG)
+    graph_path = graph.graph_beside(db)
+    auditor_config = os.path.join(root, AUDITOR_CONFIG)
     _write_json(agent_config, block)
+    _write_json(auditor_config, mcp.auditor_block(graph_path, env=env))
     prompt = (f"{instruction} Use the countersign tools to carry this out, then tell me "
               "what you did.")
 
@@ -125,13 +130,14 @@ def _print_wiring(root: str, db: str, inbox: str, instruction: str) -> None:
     print(f"  {mcp.claude_add_command(block)}")
     print(f"  {CAVEAT}")
     print()
+    print("Or run the scripted agent (no model; it replays this scenario's recorded attempts):")
+    print(f"  {shlex.quote(sys.executable)} -m countersign agent --db {shlex.quote(db)} "
+          f"--inbox {shlex.quote(inbox)} --scenario {scenario_id}")
+    print()
 
-    graph_path = graph.graph_beside(db)
-    auditor_config = os.path.join(root, AUDITOR_CONFIG)
-    _write_json(auditor_config, mcp.auditor_block(graph_path, env=env))
     print("Connect a reviewing agent (optional): read-only, and a different agent from the "
           "paying one")
-    print(f"  Wrote {auditor_config}: `countersign auditor --graph {graph_path}`.")
+    print(f"  Wrote {auditor_config}: `countersign auditor --graph {shlex.quote(graph_path)}`.")
     print("  It needs the `countersign auditor` command and relate-db.")
     if not _has_auditor():
         print("  This build has no `countersign auditor` command.")
@@ -215,13 +221,9 @@ def _command(args: argparse.Namespace) -> int:
     print()
 
     try:
-        _print_wiring(root, db, inbox, mandate.instruction)
+        _print_wiring(root, db, inbox, mandate.instruction, scenario.id)
     except OSError as exc:
         return _fail(f"could not write the MCP configuration into {root}: {exc}", 1)
-    print("Or run the scripted agent (no model; it replays this scenario's recorded attempts):")
-    print(f"  {shlex.quote(sys.executable)} -m countersign agent --db {shlex.quote(db)} "
-          f"--inbox {shlex.quote(inbox)} --scenario {scenario.id}")
-    print()
     if args.no_serve:
         print("Decide held payments with: python -m countersign holds list --db "
               f"{shlex.quote(db)}")

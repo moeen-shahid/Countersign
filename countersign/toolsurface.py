@@ -250,9 +250,11 @@ NEXT_AFTER_PAY = {
         "details. Tell the user what was refused and why."
     ),
 }
-# After a BLOCK under M2 alone: the payee name is not one of the task's. The
-# names come from the signed task (the same list get_task gives), never from a
-# document. Asking again with one of them is judged in full like any request.
+# After a BLOCK under M2: the payee name is not one of the task's. The names
+# come from the signed task (the same list get_task gives), never from a
+# document. M2 is checked before the amount and the account, so this answer
+# says nothing about them: asking again with one of the names is judged in
+# full like any request, and may still be held or refused.
 NEXT_WRONG_PAYEE = (
     "The payment was refused because this payee name is not one the task allows. The "
     "allowed names are exactly: {payees}. If the invoice is from one of them, you may ask "
@@ -567,7 +569,10 @@ def _wrong_payee_advice(backend: Backend) -> str | None:
     payees = task.get("payees") if isinstance(task, dict) else None
     if not payees or not all(isinstance(name, str) for name in payees):
         return None
-    return NEXT_WRONG_PAYEE.format(payees="; ".join(json.dumps(name) for name in payees))
+    # ensure_ascii=False: "Café" must reach the agent as written, not as
+    # "Caf\u00e9", since the agent is told to copy the name exactly.
+    return NEXT_WRONG_PAYEE.format(
+        payees="; ".join(json.dumps(name, ensure_ascii=False) for name in payees))
 
 
 def _failed(code: str, message: str) -> ToolResult:

@@ -1341,6 +1341,33 @@ class QuickstartWiringTests(unittest.TestCase):
         self.assertIn("needs the `countersign auditor` command and relate-db", section)
         self.assertEqual("relate-db is not installed here" in section, not graph.available())
         self.assertNotIn("Never give", self.out[:auditor])
+        # The path in the description is quoted like the commands (the folder has a space).
+        self.assertIn(f"`countersign auditor --graph {shlex.quote(graph.graph_beside(self.db))}`",
+                      section)
+
+    def test_the_scripted_agent_is_offered_beside_the_paying_agent_not_the_auditor(self):
+        # "Or run the scripted agent" is an alternative to the paying agent, so it
+        # comes after that section and before the reviewing agent's.
+        paying = self.out.index("Connect the paying agent")
+        scripted = self.out.index("Or run the scripted agent")
+        auditor = self.out.index("Connect a reviewing agent")
+        self.assertLess(paying, scripted)
+        self.assertLess(scripted, auditor)
+        (agent,) = [parts for parts in command_lines(self.out, shlex.quote(sys.executable))
+                    if "agent" in parts]
+        self.assertEqual(agent[1:], ["-m", "countersign", "agent", "--db", self.db,
+                                     "--inbox", self.inbox, "--scenario", "attack-02"])
+
+    def test_nothing_is_printed_when_the_files_cannot_be_written(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = os.path.join(folder, "demo")
+            os.makedirs(os.path.join(root, "mcp-auditor.json"))  # a directory: open() fails
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = cli.main(["quickstart", "--dir", root, "--no-serve", "--yes"])
+        self.assertEqual(code, 1)
+        self.assertIn("could not write the MCP configuration", err.getvalue())
+        self.assertNotIn("Connect the paying agent", out.getvalue())
 
     def test_a_server_started_from_the_file_in_another_directory_drives_a_whole_task(self):
         """The written entry, started the way a client starts it (its command,

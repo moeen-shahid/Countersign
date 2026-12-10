@@ -438,10 +438,21 @@ class WrongPayeeAdviceTests(unittest.TestCase):
         self.assertIn('exactly: "Nimbus Hosting Ltd"; "Odd \\"Name\\" BV". If',
                       self.ask(surface, "x")["next"])
 
+    def test_names_outside_ascii_are_given_as_written_not_escaped(self):
+        # The agent is told to copy the name exactly, so an escaped "\u00e9" in it would be wrong.
+        cafe, greek = "Caf\u00e9 M\u00fcller GmbH", "\u0395\u03bb\u03bb\u03ac\u03c2 AE"
+        task = {"instruction": "x", "payees": [cafe, greek], "currency": "EUR",
+                "expires_at": "2026-12-31T00:00:00+00:00"}
+        surface = build_surface(FixedBackend(task, M2_ANSWER), DictInbox({}))
+        advice = self.ask(surface, "Cafe Muller")["next"]
+        self.assertIn(f'exactly: "{cafe}"; "{greek}". If', advice)
+        self.assertNotIn("\\u", advice)
+
     def test_other_blocks_and_a_missing_task_keep_the_ordinary_text(self):
         task = {"instruction": "x", "payees": [N], "currency": "EUR", "expires_at": "-"}
         cases = [
-            (task, {**M2_ANSWER, "rules": ["M2", "P3"]}),  # a corrected name would not pass
+            # A BLOCK names one rule today; anything else than M2 alone keeps the text.
+            (task, {**M2_ANSWER, "rules": ["M2", "P3"]}),
             (task, {**M2_ANSWER, "rule": "P3", "rules": ["P3"]}),
             (None, M2_ANSWER),
             (OSError("down"), M2_ANSWER),

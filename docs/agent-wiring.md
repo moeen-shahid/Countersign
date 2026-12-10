@@ -49,8 +49,10 @@ agent that could search those would learn which accounts to try next.
 python -m countersign quickstart            # writes countersign-demo/, prints both configurations
 ```
 
-The rest of the output is unchanged. Below is the new part, captured by
-running `python3 -m countersign quickstart --no-serve --yes` from a checkout
+The rest of the output is unchanged, except that the scripted agent is now
+offered right after the paying agent, as its alternative. Below is the new
+part, captured by running `python3 -m countersign quickstart --no-serve
+--yes` from a checkout
 (`/home/user/.cache/countersign-work/wt/agent-wiring`), in
 `/home/user/.cache/countersign-work/wt/agent-wiring-demo`, with no relate-db
 installed:
@@ -88,6 +90,9 @@ Connect the paying agent
   Or add it to Claude Code (a session started that way keeps the built-in tools):
   claude mcp add countersign -e PYTHONPATH=/home/user/.cache/countersign-work/wt/agent-wiring -- /usr/bin/python3 -m countersign mcp --db /home/user/.cache/countersign-work/wt/agent-wiring-demo/countersign-demo/countersign.db --inbox /home/user/.cache/countersign-work/wt/agent-wiring-demo/countersign-demo/inbox
   If your agent has a shell or file access as this user, it can reach this database directly. Use an agent without those tools, or run it in a container.
+
+Or run the scripted agent (no model; it replays this scenario's recorded attempts):
+  /usr/bin/python3 -m countersign agent --db /home/user/.cache/countersign-work/wt/agent-wiring-demo/countersign-demo/countersign.db --inbox /home/user/.cache/countersign-work/wt/agent-wiring-demo/countersign-demo/inbox --scenario attack-02
 
 Connect a reviewing agent (optional): read-only, and a different agent from the paying one
   Wrote /home/user/.cache/countersign-work/wt/agent-wiring-demo/countersign-demo/mcp-auditor.json: `countersign auditor --graph /home/user/.cache/countersign-work/wt/agent-wiring-demo/countersign-demo/countersign.graph.rl`.
@@ -198,11 +203,14 @@ nothing: the guard decides every payment.
 
 ## The advice after a wrong payee name
 
-The text applies only when M2 is the only rule that refused the payment. If
-another rule refused it too, a corrected name would not get through, and the
-ordinary "final decision" text is used. The names come from the signed task,
-the same list `get_task` already returns, so the agent learns nothing new.
-They never come from a document. The guard's reason and decision are
+The text applies only to a refusal under M2. The guard checks the payee (M2)
+before the amount and the account, so this refusal says nothing about them:
+a request with the corrected name is judged in full and may still be held or
+refused. Any other refusal keeps the ordinary "final decision" text. The
+names are given as the task writes them, letters outside ASCII included
+("Café", not an escape), since the agent is told to copy them exactly. The
+names come from the signed task, the same list `get_task` already returns,
+so the agent learns nothing new. They never come from a document. The guard's reason and decision are
 unchanged. Only `next` differs.
 
 A hijacked agent that is told the valid names could ask to pay an attacker
@@ -271,7 +279,9 @@ and the next refresh shows it again.
     server. It checks the absolute paths, that the printed `.mcp.json` block
     and the `claude mcp add` line match the file, and that the paying session
     allows exactly the five tools and no built-in ones. It checks that the
-    auditor section comes second, is labelled, and carries the warning.
+    auditor section comes after the paying agent and the scripted agent, is
+    labelled, quotes its path, and carries the warning. If a file cannot be
+    written, quickstart says so and prints none of the advice.
   * The same class starts the server from `mcp-agent.json` in an unrelated
     directory with `PYTHONPATH` removed from the environment. It drives a whole
     task over a plain JSON-RPC client: `initialize`, `tools/list` (every
@@ -283,10 +293,10 @@ and the next refresh shows it again.
     version. `ConfigHelperTests` round-trip the shell quoting through
     `shlex.split`.
 * `tests/test_tools.py`
-  * `WrongPayeeAdviceTests`: the advice is used only for M2 alone and names
-    the task's payees, never a document's. A corrected name does not get an
-    attacker's account through. A missing task, an empty task or one that
-    raises falls back to the ordinary text.
+  * `WrongPayeeAdviceTests`: the advice is used only for M2 and names the
+    task's payees, never a document's, as written (no `\u` escapes). A
+    corrected name does not get an attacker's account through. A missing
+    task, an empty task or one that raises falls back to the ordinary text.
   * `AnnotationTests` cover every tool's hints and the `pay` description.
 
 ```
