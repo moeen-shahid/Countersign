@@ -52,7 +52,14 @@ print("\n".join(graph.history_lines(history)))
 conn.close()
 ```
 
-Relate's own command-line tool should also open the file. We have not tested this: `relate -d graph/countersign.rl --read-only "MATCH (a:Account) RETURN count(a)"`.
+Relate's own command-line tool opens the file too (tested with Relate 1.6.0). All eight queries return the same rows as `countersign graph query`, and `--read-only` leaves the file unchanged:
+
+```bash
+relate -d graph/countersign.rl --read-only "MATCH (a:Account) RETURN count(a)"
+relate query -d graph/countersign.rl --read-only < graph/queries.cypher
+```
+
+An auditor agent can query it over MCP, read-only: `relate serve -d graph/countersign.rl --read-only --mcp stdio` offers the tools `read_cypher` and `get_schema`. See "For an auditor agent" in the top-level README.
 
 ## The model
 

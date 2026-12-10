@@ -108,7 +108,16 @@ python -m countersign graph sync --db countersign-demo/countersign.db
 python -m countersign graph account MT84MALT011000012345MTLCAST001S --graph countersign-demo/countersign.graph.rl
 ```
 
-Relate's own command-line tool should open the same file, though we have not tested it: `relate -d graph/countersign.rl --read-only "MATCH (a:Account) RETURN count(a)"`.
+Relate's own command-line tool opens the same file. We ran these with Relate 1.6.0, installed with `curl -sSfL https://relatedb.ai/install.sh | bash`:
+
+```bash
+relate -d graph/countersign.rl --read-only "MATCH (a:Account) RETURN count(a)"
+relate query -d graph/countersign.rl --read-only < graph/queries.cypher    # all eight example queries
+```
+
+All eight queries return the same rows as `countersign graph query`, and `--read-only` leaves the file unchanged.
+
+**For an auditor agent.** `relate serve -d graph/countersign.rl --read-only --mcp stdio` serves the store over MCP with two tools, `read_cypher` and `get_schema`, and every write fails. To give it to Claude Code: `claude mcp add countersign-graph -- relate serve -d graph/countersign.rl --read-only --mcp stdio`. We checked the server's tools and a query with a plain MCP client, not inside Claude Code. Give it to an agent that reviews payments, never to the agent that makes them: the graph holds the accounts on file, which a hijacked paying agent should not be able to look up.
 
 ## Where the data lives
 
