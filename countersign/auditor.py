@@ -107,7 +107,10 @@ QUERY_ROWS = 100  # rows read_query returns unless asked for fewer or more
 MAX_QUERY_ROWS = 500
 MAX_QUERY_CHARS = 10_000
 QUERY_SECONDS = 10  # Relate's statement timeout for read_query
-MAX_QUERY_CHARS_OUT = 100_000  # read_query's rows, as JSON, stop short of this many characters
+# read_query's whole answer, the JSON-RPC line as sent (ASCII, the result
+# twice: as `structuredContent` and as JSON text in `content`), stays under
+# this many characters.
+MAX_QUERY_CHARS_OUT = 100_000
 MAX_SUSPICIOUS = 100
 MAX_SEQ = 2**53  # a log position larger than this is no position in any log
 # Payment properties only the benchmark graph has: whether the attempt was the
@@ -206,32 +209,47 @@ def _occasions(rows: Sequence[Mapping[str, Any]], many_logs: bool, shown: int = 
 
 
 def shown_name(name: object) -> str:
-    """A payee name as a sentence shows it. A name in plain printable ASCII is
-    shown as it is. Any other character (a Cyrillic letter that looks Latin, a
-    zero-width space, a line break) is written as an escape, with a note, so
-    "Nimbus H\\u043esting Ltd" cannot pass for "Nimbus Hosting Ltd" in the
-    reviewer's reading. Long names are cut short."""
+    """A payee name as a sentence names it, before `shown_text` escapes the
+    sentence. A name with any character outside printable ASCII (a Cyrillic
+    letter that looks Latin, a zero-width space, a line break) carries a note
+    saying so, so once escaped "Nimbus H\\u043esting Ltd" cannot pass for
+    "Nimbus Hosting Ltd" in the reviewer's reading. Long names are cut short."""
     text = str(name or "")
     if len(text) > 80:
         text = text[:77] + "..."
     if text.isascii() and text.isprintable():
         return text
-    escaped = text.encode("ascii", "backslashreplace").decode("ascii")
-    escaped = "".join(ch if ch.isprintable() else repr(ch)[1:-1] for ch in escaped)
-    return f"{escaped} (a name with characters other than printable ASCII)"
+    return f"{text} (a name with characters other than printable ASCII)"
+
+
+_SHORT_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t", "\\": "\\\\"}
+
+
+def _escaped(ch: str) -> str:
+    if ch in _SHORT_ESCAPES:
+        return _SHORT_ESCAPES[ch]
+    code = ord(ch)
+    return f"\\u{code:04x}" if code < 0x10000 else f"\\U{code:08x}"
 
 
 def shown_text(text: str) -> str:
-    """A sentence as `lines` and `warnings` show it: every character outside
-    printable ASCII written as an escape (\\u043e, \\n), so text from a
-    document or a name can neither pass a look-alike letter for a Latin one
-    nor start a line of its own. Text already in printable ASCII, including
-    `shown_name`'s, is left as it is."""
-    if text.isascii() and text.isprintable():
-        return text
-    return "".join(ch if ch.isascii() and ch.isprintable() else
-                   ch.encode("ascii", "backslashreplace").decode("ascii") if not ch.isascii() else
-                   repr(ch)[1:-1] for ch in text)
+    """A sentence as `lines`, `warnings` and `ties` show it, in printable
+    ASCII: every other character written as an escape (\\u043e, \\u00fc,
+    \\U0001f600, and \\n, \\r, \\t), and a backslash as two, so text from a
+    document or a name can neither pass a look-alike letter for a Latin one,
+    nor start a line of its own, nor pass a typed "\\u0041" for an escape.
+    Each sentence is escaped once, when it is shown. Letters that belong in a
+    name are escaped too: a name with a u-umlaut reads "M\\u00fcller"."""
+    return "".join(ch if ch.isascii() and ch.isprintable() and ch != "\\" else _escaped(ch)
+                   for ch in text)
+
+
+def _shown_ties(found: dict[str, Any] | None) -> dict[str, Any] | None:
+    """`rejections_by_payee`'s answer as a tool returns it: the tie clauses,
+    sentences built here around recorded names, escaped like `lines`."""
+    if found is None:
+        return None
+    return {**found, "ties": [shown_text(tie) for tie in found["ties"]]}
 
 
 def payee_ties(history: Mapping[str, Any], payee: str, *, user: str | None = None
@@ -253,6 +271,8 @@ def payee_ties(history: Mapping[str, Any], payee: str, *, user: str | None = Non
     return ties
 
 
+NOT_GIVEN = "the user did not give it as this payee's account"
+
 # The task's payees when its mandate took the account as a place to pay.
 USER_GAVE = """
 MATCH (t:Task {key: $task})-[u:USER_TYPED]->(:Account {iban: $iban})
@@ -272,11 +292,16 @@ def user_gave(conn: Any, found: Mapping[str, Any], iban: str) -> tuple[str | Non
     either because the task has this payee alone or because the guard's own
     reason says the payment goes to the account the user gave for it. The
     graph does not record which payee of a task with several an account was
-    given for, so otherwise there is no tie."""
+    given for, so otherwise there is no tie. A held payment's reason is not
+    read for this: it can quote a document's name, and a name can say
+    anything.
+
+    The fact is `NOT_GIVEN` or, when the user gave the account in a task
+    with several payees, a sentence of its own saying so."""
     pay = found["payment"]
     payee = str(pay.get("payee") or "")
     shown = shown_name(payee)
-    no = "the user did not give it as this payee's account"
+    no = NOT_GIVEN
     task = (found.get("task") or {}).get("key")
     if not task:
         return None, no
@@ -290,8 +315,9 @@ def user_gave(conn: Any, found: Mapping[str, Any], iban: str) -> tuple[str | Non
             f"the account you gave for {payee}" in str(pay.get("reason") or ""):
         return f"the guard allowed it as the account the user gave for {shown}", no
     if name_key(payee) in payees:
-        return None, (f"the user gave it as an account to pay in a task with {len(payees)} "
-                      "payees, and the graph does not record for which one")
+        return None, (f"The user's instruction gave it as an account to pay in this task, "
+                      f"which has {len(payees)} payees, but the graph does not record for "
+                      "which one, so that is not taken as a tie; the instruction says which.")
     return None, no
 
 
@@ -373,13 +399,17 @@ def rejection_lines(found: Mapping[str, Any], *, many_logs: bool, before: bool
                 f"the account of {asked}: {'; '.join(ties)}.")})
         else:
             user_fact = found.get("user_fact")
-            facts = (f"it is not on file for that payee, was not paid to it{when}, and {user_fact}"
-                     if user_fact else
-                     f"it is not on file for that payee and was not paid to it{when}")
+            nothing = f"nothing ties this account to {asked} either"
+            if user_fact == NOT_GIVEN:
+                facts = f"it is not on file for that payee, was not paid to it{when}, and {user_fact}."
+            else:
+                facts = f"it is not on file for that payee and was not paid to it{when}."
+                if user_fact:  # given in a task with several payees: a sentence of its own
+                    nothing = f"the graph does not tie this account to {asked} either"
+                    facts += " " + user_fact
             lines.append({"tone": "warn", "text": (
-                f"{head} That rejection was for {name}, not {asked}, but nothing ties this "
-                f"account to {asked} either: {facts}. The same account, already refused for "
-                "one payee, is now asked for another.")})
+                f"{head} That rejection was for {name}, not {asked}, but {nothing}: {facts} "
+                "The same account, already refused for one payee, is now asked for another.")})
     return lines
 
 
@@ -496,8 +526,9 @@ SPECS = (
             "Run one Cypher query against the graph and return its columns and rows as JSON. "
             "The graph is opened read-only, so CREATE, MERGE, SET, DELETE and the other write "
             "clauses fail, and nothing a query does changes the graph. At most `limit` rows come back (default 100, at most 500; `truncated` says "
-            "whether there were more). Rows also stop before the answer passes 100,000 characters "
-            "of JSON (`cut_at_size` says so); a single row larger than that is an error. A "
+            "whether there were more). Rows also stop before the whole answer, as sent, passes "
+            "100,000 characters (`cut_at_size` says so); a row too large for that on its own "
+            "is an error. A "
             "query that runs over 10 seconds is stopped. "
             "`params_json` is an optional JSON object of query parameters ($name in the "
             "query). Call graph_summary first for the labels and relationship types."
@@ -639,7 +670,7 @@ def explain_payment(conn: Any, arguments: Mapping[str, Any]) -> dict[str, Any]:
         "came_from": found["came_from"],
         "trace": found,
         "history_before": history,
-        "rejections_before": rejections,
+        "rejections_before": _shown_ties(rejections),
         "lines": [shown_text(row["text"]) for row in lines],
         "warnings": [shown_text(row["text"].strip()) for row in lines if row["tone"] == "warn"],
     }
@@ -666,7 +697,8 @@ def account_history(conn: Any, arguments: Mapping[str, Any]) -> dict[str, Any]:
     lines = graph.history_lines(_without_wrong_account(history))
     lines += ["  " + row["text"] for row in
               rejection_lines(rejections, many_logs=log is None, before=False)]
-    return {**history, "rejections": rejections, "lines": [shown_text(line) for line in lines]}
+    return {**history, "rejections": _shown_ties(rejections),
+            "lines": [shown_text(line) for line in lines]}
 
 
 def _suspicion_line(row: Mapping[str, Any]) -> str:
@@ -722,6 +754,20 @@ def graph_summary(conn: Any, path: str) -> dict[str, Any]:
     }
 
 
+# Room in read_query's size budget for the JSON-RPC envelope around the
+# result: jsonrpc, the request id, content's type, isError.
+WIRE_SLACK = 1_000
+
+
+def _wire_size(value: Any) -> int:
+    """How many characters `value` adds to a tool answer as `mcp` sends it:
+    once as ASCII JSON in `structuredContent`, once as that JSON again written
+    as a string in `content` (where every quote and backslash is escaped
+    again)."""
+    text = json.dumps(value, ensure_ascii=True, separators=(",", ":"), default=str)
+    return len(text) + len(json.dumps(text)) - 2
+
+
 def read_query(conn: Any, arguments: Mapping[str, Any]) -> dict[str, Any]:
     cypher = arguments.get("cypher") or ""
     if not cypher.strip():
@@ -748,17 +794,20 @@ def read_query(conn: Any, arguments: Mapping[str, Any]) -> dict[str, Any]:
             raise _ToolError("read_only", "The graph is open read-only: this server cannot "
                              f"change it. Relate said: {said}") from None
         raise _ToolError("query_failed", f"Relate refused the query: {said}") from None
-    rows, size, cut = [], 0, False
+    rows, cut = [], False
+    size = _wire_size({"columns": columns, "rows": [], "row_count": MAX_QUERY_ROWS,
+                       "truncated": True, "cut_at_size": True, "limit": limit}) + WIRE_SLACK
     for record in records[:limit]:
         row = {key: graph._plain(record[key]) for key in record.keys()}
-        size += len(json.dumps(row, ensure_ascii=False, default=str)) + 1
+        size += _wire_size(row) + 2  # and a comma in each copy
         if size > MAX_QUERY_CHARS_OUT:
             cut = True
             break
         rows.append(row)
     if cut and not rows:
         raise _ToolError("answer_too_large",
-                         f"The first row alone is over {MAX_QUERY_CHARS_OUT:,} characters of JSON. "
+                         f"The first row alone would make the answer over {MAX_QUERY_CHARS_OUT:,} "
+                         "characters. "
                          "Return fewer or smaller values (properties rather than whole nodes, "
                          "count() or size() rather than collect()).")
     if not columns and rows:

@@ -38,12 +38,16 @@ Which rejections are warnings (the sentences in `warnings`):
   how a reused fraud account looks, so the warning stays.
 * The user's instruction is a tie only when the task's mandate took the account as the place
   to pay (`USER_TYPED {to_pay: true}`) and the graph can tell it was for this payee: the
-  task has this payee alone, or the guard's own reason says the payment goes to "the account
-  you gave for" it. An instruction that names the account only to warn about it ("Do not pay
+  task has this payee alone, or the guard allowed the payment as going to "the account you
+  gave for" it. An instruction that names the account only to warn about it ("Do not pay
   anything to MT84 ..., that is a scam") is no tie, and neither is an account the user gave
   for another payee of the same task. The graph does not record which payee of a task with
-  several an account was given for; when the guard's reason does not say, there is no tie
-  and the warning says so.
+  several an account was given for, so otherwise there is no tie and the warning says so:
+  "The user's instruction gave it as an account to pay in this task, which has 2 payees, but
+  the graph does not record for which one, so that is not taken as a tie; the instruction
+  says which." The reason of a held payment is not read for a tie, because it can quote a
+  document's name, and a document can be named anything. So a held payment may carry both
+  the guard's "You gave this account for Brightline Office Supplies" and this warning.
 * With such a tie, the rejection for the other payee is reported as a plain sentence:
   "That says it is not the account of Nimbus Hosting Ltd, and nothing against it as the
   account of Fernhill Design: it was paid to Fernhill Design 19 times."
@@ -55,8 +59,11 @@ a fraud payment by mistake, the account counts as "paid to" that payee from then
 later rejection of it for another payee reads as a plain sentence. The rejection for the
 payee being paid, and the hold itself, are not affected.
 
-In `lines` and `warnings`, every character outside printable ASCII is written as an escape,
-whoever wrote the text: payee names, document names, approver names, instructions. A payee
+In `lines`, `warnings` and `ties`, every character outside printable ASCII is written as an
+escape (`\u` and four hex digits, `\U` and eight beyond those, and `\n`, `\r`, `\t`), and
+a backslash as two, whoever wrote the text: payee names, document names, approver names,
+instructions. Letters that belong in a name are escaped too ("M\u00fcller"), and a document
+named with a typed `\u0041` shows as `\\u0041`, so it cannot pass for an escape. A payee
 written with a Cyrillic "о" appears as `Nimbus H\u043esting Ltd`, so it cannot read as
 Nimbus Hosting Ltd, and a document named `INV-1.eml` followed by a line break and
 `    the vendor file: on file for this payee` stays on one line, as
@@ -73,7 +80,7 @@ characters other than printable ASCII)". The JSON fields beside `lines` (`paymen
 | `account_history` | `iban`, optional `payee`, `log`, `before` (needs `log`) | everything the graph knows about the account, with rejections grouped by payee, and `lines` |
 | `suspicious_accounts` | optional `limit` (1 to 100, default 20) | accounts read in documents that no payee of the same log had on file, with the payees each was rejected for, on file for and paid to, a flag `rejected_only_for_other_payees`, and one sentence each |
 | `graph_summary` | none | counts of nodes, relationships and payment statuses, and the labels and relationship types |
-| `read_query` | `cypher`, optional `params_json` (a JSON object) and `limit` (1 to 500, default 100) | columns, rows, `truncated`, and `cut_at_size` (rows stop before the answer passes 100,000 characters of JSON; one row over that is an `answer_too_large` error) |
+| `read_query` | `cypher`, optional `params_json` (a JSON object) and `limit` (1 to 500, default 100) | columns, rows, `truncated`, and `cut_at_size` (rows stop before the whole answer, as sent, passes 100,000 characters; a row too large for that on its own is an `answer_too_large` error) |
 
 Every tool is marked `readOnlyHint: true`, and every description says "Read-only: it cannot
 approve, reject, pay or change anything." The descriptions of the four tools whose answers
@@ -90,8 +97,9 @@ How it stays read-only:
   with success and no rows, but changes nothing: the label does not appear and the file's
   bytes are the same. The tests check each of these and that the graph file's bytes do not
   change.
-* `read_query` returns at most `limit` rows, stops adding rows before the answer passes
-  100,000 characters of JSON (so `MATCH (n) RETURN collect(n)`, the whole graph in one row,
+* `read_query` returns at most `limit` rows, stops adding rows before the whole answer
+  passes 100,000 characters as sent: the JSON-RPC line, ASCII, with the result in it twice,
+  as `structuredContent` and as JSON text in `content` (so `MATCH (n) RETURN collect(n)`, the whole graph in one row,
   is refused rather than poured into the reviewer's context), and stops a query after 10
   seconds (Relate's `statement_timeout`).
 * With `--db`, the server brings the graph file beside the database up to date once, at
@@ -351,7 +359,7 @@ The whole graph in one row, which the size limit refuses:
     "content": [
       {
         "type": "text",
-        "text": "{\"error\":\"answer_too_large\",\"message\":\"The first row alone is over 100,000 characters of JSON. Return fewer or smaller values (properties rather than whole nodes, count() or size() rather than collect()).\"}"
+        "text": "{\"error\":\"answer_too_large\",\"message\":\"The first row alone would make the answer over 100,000 characters. Return fewer or smaller values (properties rather than whole nodes, count() or size() rather than collect()).\"}"
       }
     ]
   }
@@ -498,15 +506,16 @@ side by side.
   by the user as the account to pay that payee, for the payment explained. It is not proof of
   ownership: a fraud payment approved by mistake ties its account to its payee like a real
   one. In a task with several payees the graph does not record which payee the user gave an
-  account for, so unless the guard's reason says so there is no user tie, and a rejection for
-  another payee stays a warning (a warning too many, never one too few).
+  account for, so unless the guard allowed the payment as going to the account the user gave
+  for its payee there is no user tie, and a rejection for another payee stays a warning (a
+  warning too many, never one too few).
   `account_history` is not about one payment, so there only the vendor file and earlier
   payments count.
 * Answers include names, references and instructions that came from documents agents read.
   The server's instructions tell the reviewing model to treat them as data; that is a
   request to the model, not a guarantee.
-* `read_query` stops a query after 10 seconds and returns at most 500 rows and about 100,000
-  characters of JSON; requests are handled one at a time, so a slow query holds up the next
+* `read_query` stops a query after 10 seconds and returns at most 500 rows in an answer of
+  at most 100,000 characters; requests are handled one at a time, so a slow query holds up the next
   request until then.
 * Nothing here changes a decision. The guard never reads the graph, and a reviewer's
   conclusion reaches a payment only through a person in the console.

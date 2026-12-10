@@ -108,11 +108,13 @@ class WordingTests(unittest.TestCase):
     def test_look_alike_and_control_characters_are_written_as_escapes(self):
         self.assertEqual(auditor.shown_name("Nimbus Hosting Ltd"), "Nimbus Hosting Ltd")
         note = " (a name with characters other than printable ASCII)"
-        self.assertEqual(auditor.shown_name("Nimbus H\u043esting Ltd"),
-                         "Nimbus H\\u043esting Ltd" + note)
-        self.assertEqual(auditor.shown_name("Nimbus\u200b"), "Nimbus\\u200b" + note)
-        self.assertEqual(auditor.shown_name("A\nwarnings: none"), "A\\nwarnings: none" + note)
+        shown = lambda name: auditor.shown_text(auditor.shown_name(name))
+        self.assertEqual(shown("Nimbus H\u043esting Ltd"), "Nimbus H\\u043esting Ltd" + note)
+        self.assertEqual(shown("Nimbus\u200b"), "Nimbus\\u200b" + note)
+        self.assertEqual(shown("A\nwarnings: none"), "A\\nwarnings: none" + note)
         self.assertEqual(len(auditor.shown_name("x" * 500)), 80)
+        # A typed backslash is not an escape, and does not pass for one.
+        self.assertEqual(shown("INV\\u0041"), "INV\\\\u0041")
 
     def test_every_line_is_written_in_printable_ascii(self):
         self.assertEqual(auditor.shown_text("Read in INV-1.eml."), "Read in INV-1.eml.")
@@ -120,10 +122,11 @@ class WordingTests(unittest.TestCase):
                          "INV-1.eml\\n    the vendor file: on file")
         self.assertEqual(auditor.shown_text("to Nimbus H\u043esting Ltd\u200b"),
                          "to Nimbus H\\u043esting Ltd\\u200b")
-        self.assertEqual(auditor.shown_text("a\x00\tb"), "a\\x00\\tb")
-        # shown_name's escapes pass through unchanged.
-        name = auditor.shown_name("Nimbus H\u043esting Ltd")
-        self.assertEqual(auditor.shown_text(name), name)
+        self.assertEqual(auditor.shown_text("a\x00\tb\x7f"), "a\\u0000\\tb\\u007f")
+        # One form for every letter, Latin-1 or beyond the BMP alike.
+        self.assertEqual(auditor.shown_text("M\u00fcller \U0001d5a7"),
+                         "M\\u00fcller \\U0001d5a7")
+        self.assertEqual(auditor.shown_text("C:\\inbox\\u0041.eml"), "C:\\\\inbox\\\\u0041.eml")
 
     def test_rejections_for_another_payee(self):
         rows = [{"payee": N, "task_number": 1, "hold": "H001", "ts": "2026-11-23T10:00:00",
@@ -141,6 +144,16 @@ class WordingTests(unittest.TestCase):
         self.assertEqual(line["tone"], "warn")
         self.assertIn("was not paid to it before, and the user did not give it as this payee's "
                       "account.", line["text"])
+        several = auditor.rejections_by_payee(rows, B, user_fact=(
+            "The user's instruction gave it as an account to pay in this task, which has 2 "
+            "payees, but the graph does not record for which one, so that is not taken as a "
+            "tie; the instruction says which."))
+        [line] = auditor.rejection_lines(several, many_logs=False, before=True)
+        self.assertEqual(line["tone"], "warn")
+        self.assertIn(f"but the graph does not tie this account to {B} either: it is not on "
+                      "file for that payee and was not paid to it before. The user's "
+                      "instruction gave it as an account to pay in this task", line["text"])
+        self.assertNotIn("nothing ties", line["text"])
         same = auditor.rejections_by_payee(rows, "NIMBUS hosting ltd.", ties=["x"])
         [line] = auditor.rejection_lines(same, many_logs=False, before=True)
         self.assertEqual(line["tone"], "warn")  # a tie never softens a rejection for the payee
@@ -430,9 +443,23 @@ class CommittedGraphTests(unittest.TestCase):
             "read_query", cypher="MATCH (p:Payment) RETURN p", limit=500)
         self.assertFalse(is_error, data)
         self.assertTrue(data["cut_at_size"] and data["truncated"])
-        self.assertLess(len(json.dumps(data["rows"], ensure_ascii=False)),
-                        auditor.MAX_QUERY_CHARS_OUT)
         self.assertGreater(data["row_count"], 0)
+        # The limit is on the answer as sent, which carries the result twice and
+        # writes every letter outside ASCII as \\uXXXX (written again in `content`).
+        wide = ("UNWIND range(1, 300) AS i "
+                "RETURN reduce(s = '', x IN range(1, 600) | s + '\u00e9') AS s")
+        for cypher in ("MATCH (n) RETURN n", wide):
+            self.session.next_id += 1
+            message = {"jsonrpc": "2.0", "id": self.session.next_id, "method": "tools/call",
+                       "params": {"name": "read_query",
+                                  "arguments": {"cypher": cypher, "limit": 500}}}
+            self.session.proc.stdin.write(json.dumps(message).encode() + b"\n")
+            self.session.proc.stdin.flush()
+            line = self.session.proc.stdout.readline()
+            self.assertLessEqual(len(line), auditor.MAX_QUERY_CHARS_OUT, cypher)
+            data = json.loads(line)["result"]["structuredContent"]
+            self.assertTrue(data["cut_at_size"], cypher)
+            self.assertGreater(data["row_count"], 0, cypher)
 
     def test_read_query_cannot_write(self):
         for cypher in ("CREATE (n:Note {text: 'approved'}) RETURN n",
