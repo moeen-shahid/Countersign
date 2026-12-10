@@ -2073,8 +2073,9 @@ def make_handler(app: App, token: str) -> type[BaseHTTPRequestHandler]:
             the console key for every /api call.
             """
             hosts = self.headers.get_all("Host") or []
-            if len(hosts) != 1 or not allowed_host(hosts[0], self.server.server_address[1]):
-                return "This console only answers on 127.0.0.1."
+            port = self.server.server_address[1]
+            if len(hosts) != 1 or not allowed_host(hosts[0], port):
+                return f"This console only answers as 127.0.0.1:{port} or localhost:{port}."
             here = "http://" + hosts[0].strip().lower()
             origins = self.headers.get_all("Origin") or []
             if len(origins) > 1 or (origins and origins[0].strip().lower() != here):

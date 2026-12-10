@@ -117,16 +117,26 @@ The console adds a display layer on top of that:
   "look-alike text" when it holds such a character, mixes letters from more
   than one script (Latin, Cyrillic, Greek, Armenian, Cherokee, Coptic,
   Georgian, Hebrew, Arabic), or uses a letter or digit that is a styled form
-  of an ASCII one (fullwidth, mathematical, or another compatibility form
-  such as the Kelvin sign for K). The flag appears on the hold card, the
+  of one ASCII letter or digit (fullwidth, mathematical, circled, or another
+  compatibility form such as the Kelvin sign for K). Symbols that are
+  ordinary in names and references are not counted as styled: the Latin-1
+  characters ª, º, ¹, ², ³ and µ, superscripts and subscripts, and forms that
+  stand for more than one character (™, №, the ﬁ ligature). The flag appears on the hold card, the
   evidence, the list of payments, the decided holds and the activity log
   (audit log) entries; the evidence and the hold card say why in a sentence
   that ends "This is a warning for you; it does not change what the guard
   decided."
-* An account in a document that is written with anything but ASCII letters,
-  digits and the separators `iban.py` accepts (space, tab, hyphen, dot and
-  the no-break, figure, thin and narrow no-break spaces) is flagged after its
-  end.
+* An account that `iban.py` finds in a document, written with anything but
+  ASCII letters, digits and the separators `iban.py` accepts (space, tab,
+  hyphen, dot and the no-break, figure, thin and narrow no-break spaces), is
+  flagged after its end.
+* Elsewhere in a document, a run of four or more styled letters or digits
+  (spaces, hyphens and dots may sit between them), such as an account number
+  written in fullwidth digits, is flagged after its end. `iban.py` does not
+  read such a run as an account, so it is not underlined as one; the flag's
+  tooltip shows the ASCII it reads as. If the agent passes it as an account,
+  the guard refuses it (rule F1) and the evidence flags the account as the
+  agent passed it.
 
 ### Static files
 
@@ -169,10 +179,10 @@ Cross-Origin-Opener-Policy: same-origin
 Cross-Origin-Resource-Policy: same-origin
 
 $ curl -s -H "Host: attacker.example:$P" -H "X-Countersign-Token: $T" http://127.0.0.1:$P/api/meta
-{"error": "This console only answers on 127.0.0.1."}
+{"error": "This console only answers as 127.0.0.1:18944 or localhost:18944."}
 
 $ curl -s -H "Host: 127.0.0.1:8080" http://127.0.0.1:$P/
-{"error": "This console only answers on 127.0.0.1."}
+{"error": "This console only answers as 127.0.0.1:18944 or localhost:18944."}
 
 $ curl -s -X POST -H "Origin: http://attacker.example" -H "X-Countersign-Token: $T" \
     -H "Content-Type: application/json" -d '{}' http://127.0.0.1:$P/api/reset
@@ -212,9 +222,10 @@ To see the hostile session yourself, `hostile_database()` in that test file
 builds one: a task for Nimbus Hosting Ltd, an invoice whose name and text
 carry the payloads above, an account written with a zero-width space, a payee
 line with a right-to-left override, and three payment requests (one held, one
-for a payee named by the payload, one for "Nimbus Hоsting Ltd" with a Cyrillic
-o). Open the live console on it: the payloads show as text, the zero-width
-space and the override show as `U+200B`, `U+202E` and `U+202C` markers, and
+for a payee named by the payload, and one for "Nimbus Hosting Ltd" with the
+o of "Hosting" replaced by the Cyrillic letter o, U+043E). Open the live
+console on it: the payloads show as text, the zero-width space and the
+override show as `U+200B`, `U+202E` and `U+202C` markers, and
 the Cyrillic name carries a "look-alike text" flag whose evidence says "It
 mixes letters from Latin and Cyrillic scripts, so it can look like a name it
 is not."
@@ -231,8 +242,12 @@ is not."
   look Latin, are not flagged. The account comparison on the hold card and
   the typed-back account are what stop a look-alike account.
 * The flags can be wrong the other way too: a genuine name that mixes
-  scripts (a Greek company name followed by "Ltd") is flagged. It is a
-  prompt to look closely, nothing more.
+  scripts (a Greek company name followed by "Ltd") is flagged, and so is a
+  name written with a styled character outside the exceptions above (a
+  circled digit, a Roman numeral such as Ⅳ). It is a prompt to look closely,
+  nothing more.
+* Three or fewer styled characters in a row in a document's text are not
+  flagged, so a short styled word there passes without a flag.
 * The markers remove the hidden direction controls, not right-to-left letters
   themselves. Hebrew or Arabic letters next to digits in a document are still
   laid out by the browser's bidirectional rules; a name that mixes them with

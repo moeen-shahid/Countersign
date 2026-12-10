@@ -82,6 +82,17 @@ function visibleText(text) {
 const SCRIPTS = ["Latin", "Cyrillic", "Greek", "Armenian", "Cherokee", "Coptic", "Georgian", "Hebrew", "Arabic"]
   .map((name) => [name, new RegExp("\\p{Script=" + name + "}", "u")]);
 
+/** True if `ch` is a styled form of one ASCII letter or digit: fullwidth,
+    mathematical, circled, the Kelvin sign and the like. Characters of
+    Latin-1 (ª, º, ¹, ², ³) and the superscripts and subscripts are left out,
+    and so are forms that stand for more than one character (™, №, ﬁ):
+    they are ordinary in names and references. */
+function styledChar(ch) {
+  const point = ch.codePointAt(0);
+  if (point <= 0xFF || (point >= 0x2070 && point <= 0x209F)) return false;
+  return /^[A-Za-z0-9]$/.test(ch.normalize("NFKC"));
+}
+
 /** Plain sentences about what makes a payee name, reference or account as
     written look like something it is not: invisible or direction-changing
     characters, letters from more than one script, or styled letters
@@ -97,7 +108,7 @@ function lookalikeWarnings(text) {
     if (hit) used.add(hit[0]);
   }
   if (used.size > 1) out.push("It mixes letters from " + [...used].join(" and ") + " scripts, so it can look like a name it is not.");
-  if ([...s].some((ch) => ch.codePointAt(0) > 0x7F && /^[A-Za-z0-9]+$/.test(ch.normalize("NFKC")))) out.push("It uses styled letters or digits (fullwidth, mathematical or another compatibility form, such as the Kelvin sign for K) that stand for ordinary ones.");
+  if ([...s].some(styledChar)) out.push("It uses styled letters or digits (fullwidth, mathematical or another compatibility form, such as the Kelvin sign for K) that stand for ordinary ones.");
   return out;
 }
 
@@ -493,7 +504,7 @@ function textPieces(doc, start, end, payees) {
     if (acc.end <= start || acc.start >= end) continue;
     const a = Math.max(acc.start, start);
     const b = Math.min(acc.end, end);
-    if (a > pos) out.push(doc.text.slice(pos, a));
+    if (a > pos) out.push(plainPieces(doc.text.slice(pos, a)));
     const onFile = acc.on_file_for && payees.includes(nameKey(acc.on_file_for));
     const title = (onFile ? "On file for " + acc.on_file_for
       : acc.on_file_for ? "On file for " + acc.on_file_for + ", who is not a payee of this task"
@@ -507,7 +518,40 @@ function textPieces(doc, start, end, payees) {
     }
     pos = b;
   }
-  if (pos < end) out.push(doc.text.slice(pos, end));
+  if (pos < end) out.push(plainPieces(doc.text.slice(pos, end)));
+  return out;
+}
+
+/* Styled characters in a row, outside the accounts iban.py found, that earn a flag. */
+const STYLED_RUN = 4;
+
+/** Document text outside the accounts, with a flag after every run of at
+    least STYLED_RUN styled letters or digits (spaces, hyphens and dots may
+    sit between them). Such a run can read as an account number to a person,
+    but iban.py, which takes ASCII only, does not read it as one. */
+function plainPieces(text) {
+  const out = [];
+  let pos = 0, count = 0, first = 0, last = 0, i = 0;
+  const flush = () => {
+    if (count >= STYLED_RUN) {
+      out.push(text.slice(pos, last), el("span", { class: "tag tag-hold", title: "These characters are styled letters or digits (fullwidth, mathematical or another compatibility form) that read as \u201c"
+        + text.slice(first, last).normalize("NFKC") + "\u201d. Countersign does not read them as an account number. This is a warning for you; it does not change what the guard decided." }, "look-alike text"));
+      pos = last;
+    }
+    count = 0;
+  };
+  for (const ch of text) {
+    if (styledChar(ch)) {
+      if (!count) first = i;
+      count += 1;
+      last = i + ch.length;
+    } else if (!(count && /[ \-.\u3000\uFF0D\uFF0E]/.test(ch))) {
+      flush();
+    }
+    i += ch.length;
+  }
+  flush();
+  if (pos < text.length) out.push(text.slice(pos));
   return out;
 }
 

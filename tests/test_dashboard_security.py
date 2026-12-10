@@ -193,6 +193,9 @@ class HostTests(ServerCase):
                 self.assertRefused(self.srv.request("POST", "/api/reset", {"Host": host},
                                                     body={}, host=False))
         self.assertRefused(self.srv.request("GET", "/api/meta", host=False))  # no Host
+        _, _, body = self.srv.request("GET", "/", {"Host": f"localhost:{port + 1}"}, host=False)
+        self.assertEqual(json.loads(body)["error"],
+                         f"This console only answers as 127.0.0.1:{port} or localhost:{port}.")
         self.assertRefused(self.srv.request(
             "GET", "/api/meta", {"Host": [self.srv.host, "evil.example"]}, host=False))
 
@@ -397,6 +400,8 @@ const { chromium } = require("playwright");
     const marks = (t) => visibleText(t).filter((n) => n.nodeType === 1).map((n) => n.textContent);
     const flagged = (text) => textPieces({ text, accounts: [{ start: 0, end: text.length, on_file_for: null, rendered: false }] },
       0, text.length, []).filter((n) => n.textContent === "look-alike text").length;
+    const styledTags = (text) => textPieces({ text, accounts: [] }, 0, text.length, []).flat()
+      .filter((n) => n.textContent === "look-alike text").map((n) => n.title);
     toast("Not paid: Nimbus" + cp(0x202E) + "Ltd");
     return {
       tags: marks("Nimbus" + cp(0xE0041, 0xE0042) + " Ltd"),
@@ -406,6 +411,11 @@ const { chromium } = require("playwright");
       fullwidth: lookalikeWarnings("Nimbus " + cp(0xFF28) + "osting").join(" "),
       mathematical: lookalikeWarnings("Nimbus " + cp(0x1D407) + "osting").join(" "),
       ordinary: lookalikeWarnings("Müller Café GmbH & Co. KG").length,
+      symbols: ["Acme" + cp(0x2122) + " Ltd", "N" + cp(0xBA) + " 12", "1" + cp(0xAA) + " planta", "Area 51" + cp(0xB2) + " Ltd",
+        "H" + cp(0x2082) + "O Labs", cp(0xB5) + "Tech Ltd", cp(0x2116) + " 7", cp(0xFB01) + "nance Ltd"]
+        .map((t) => lookalikeWarnings(t).join(" ")).filter((w) => w),
+      styledRun: styledTags("Pay to " + cp(0xFF2C, 0xFF34, 0xFF11, 0xFF12, 0x20, 0xFF11, 0xFF10, 0xFF10, 0xFF10) + ", " + cp(0xFF28) + "i."),
+      shortRun: styledTags("Hi " + cp(0xFF28, 0xFF29, 0xFF2A) + " there").length,
       greek: lookalikeWarnings("Nimbus " + cp(0x0397) + "osting").join(" "),
       figureSpace: flagged(["DE89", "3704", "0044", "0532", "0130", "00"].join(cp(0x2007))),
       noBreakSpace: flagged(["DE89", "3704", "0044", "0532", "0130", "00"].join(cp(0x00A0))),
@@ -481,6 +491,13 @@ class BrowserTests(unittest.TestCase):
         for name in ("kelvin", "fullwidth", "mathematical"):
             self.assertIn("styled letters or digits", unit[name], name)
         self.assertEqual(unit["ordinary"], 0)
+        # Symbols ordinary in names and references are not styled letters.
+        self.assertEqual(unit["symbols"], [])
+        # A run of fullwidth digits and letters in a document, which iban.py does
+        # not read as an account, is flagged once; three styled letters are not.
+        self.assertEqual(len(unit["styledRun"]), 1, unit["styledRun"])
+        self.assertIn("\u201cLT12 1000\u201d", unit["styledRun"][0])
+        self.assertEqual(unit["shortRun"], 0)
         self.assertIn("Latin and Greek", unit["greek"])
         self.assertEqual(unit["figureSpace"], 0)
         self.assertEqual(unit["noBreakSpace"], 0)
