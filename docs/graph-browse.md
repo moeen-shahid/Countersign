@@ -52,11 +52,26 @@ with `RELATE_AUTH=neo4j:<password>` in the server's environment.
   terminal reaches only `countersign graph browse`, which stops the server,
   waits for it and then checks the file. Closing the terminal (SIGHUP) or
   SIGTERM stops it the same way. Once stopping has begun, pressing Ctrl-C
-  again is ignored, so the stop and the check always finish and the server is
-  never left running on its own.
+  again is ignored, so a second Ctrl-C cannot cut the stop or the check short.
+  If `countersign graph browse` is killed outright (SIGKILL, the out-of-memory
+  killer, a crash), none of that runs. On Linux the kernel then sends the
+  server SIGTERM (the command asks for this with `prctl(PR_SET_PDEATHSIG)`),
+  so it stops too. On macOS and Windows it keeps serving the read-only store on
+  127.0.0.1 until you stop it by hand (find it with `ps aux | grep 'relate
+  serve'` or Task Manager).
 * **Port.** 7687 by default. If 7687 is taken (a local Neo4j often uses it),
   the command takes the next free port up to 7699 and prints it. If you
-  name a taken port with `--port`, the command stops and tells you. A port
+  name a taken port with `--port`, the command stops and tells you. A
+  listener on every address (0.0.0.0 or ::) counts as taking the port, since
+  the command also tries to connect to it. A port that cannot be used for
+  another reason is not called "in use"; the command gives the system's reason:
+
+  ```
+  $ python3 -m countersign graph browse --port 80
+  countersign graph: Cannot listen on port 80 on 127.0.0.1: Permission denied (ports below 1024 need extra privileges); choose another with --port.
+  ```
+
+  A port
   whose only use is the closed connections of a session that just ended
   counts as free, so a new session gets the same port straight away.
 
@@ -207,7 +222,11 @@ write refused: ClientError {neo4j_code: Neo.ClientError.Statement.SemanticError}
     `--bolt` only, with no `--http`, `--mcp`, `--load` or `--auth` and the
     password not in it);
   * the credential passed in the environment;
-  * port choice, and a taken port refused;
+  * port choice; a taken port refused, including one taken by a listener on
+    0.0.0.0 or ::; a port refused for another reason (permission) reported as
+    that reason, not as "in use";
+  * on Linux, a child started with the parent-death signal stops when its
+    parent is killed with SIGKILL;
   * Ctrl-C, SIGTERM and SIGHUP handling, Ctrl-C pressed again while the
     server stops, a server that does not start, and a server that stops by
     itself;
@@ -218,8 +237,10 @@ write refused: ClientError {neo4j_code: Neo.ClientError.Statement.SemanticError}
   A live test starts the real `relate serve` on a copy of the store, performs
   a Bolt handshake, sends Ctrl-C to the process group, and checks the exit
   code, the sha256 and that no file was left beside the store. A second live
-  test sends Ctrl-C eight times in a row and checks the same. Both are
-  skipped when `relate` is not on PATH.
+  test sends Ctrl-C eight times in a row and checks the same. A third (Linux
+  only) kills `countersign graph browse` with SIGKILL and checks that
+  `relate serve` stops as well. All three are skipped when `relate` is not on
+  PATH.
 
 ## Limits
 

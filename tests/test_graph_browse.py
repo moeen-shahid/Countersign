@@ -11,6 +11,7 @@ Relate's command-line program is not on PATH.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import os
@@ -35,6 +36,8 @@ NEEDS_RELATE = unittest.skipUnless(graph.available(), "relate-db is not installe
 NEEDS_RELATE_CLI = unittest.skipUnless(shutil.which("relate"),
                                        "Relate's command-line program is not on PATH")
 FAKE_RELATE = "/opt/relate/bin/relate"
+LINUX_ONLY = unittest.skipUnless(sys.platform.startswith("linux"),
+                                 "the parent-death signal is Linux only")
 
 
 def run_cli(*argv: str) -> tuple[int, str, str]:
@@ -48,6 +51,36 @@ def free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
+
+
+def gone(pid: int, seconds: float) -> bool:
+    """True once `pid` has exited (a zombie waiting for its reaper counts)."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            with open(f"/proc/{pid}/stat") as handle:
+                if handle.read().rpartition(")")[2].split()[0] == "Z":
+                    return True
+        except OSError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def relate_serving(port: int) -> list[int]:
+    """The pids of `relate serve` processes with --bolt `port` (Linux, from /proc)."""
+    pids = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/cmdline", "rb") as handle:
+                argv = handle.read().split(b"\0")
+        except OSError:
+            continue
+        if argv[0].endswith(b"relate") and b"serve" in argv and str(port).encode() in argv:
+            pids.append(int(name))
+    return pids
 
 
 def sha256(path: str) -> str:
@@ -194,7 +227,9 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(env, {"PATH": "/bin", "RELATE_AUTH": "neo4j:s3cret"})
 
     def test_port_choice(self):
-        with mock.patch.object(graph_browse, "port_free", side_effect=lambda p: p != 7687):
+        taken = mock.patch.object(graph_browse, "_port_problem",
+                                  side_effect=lambda p: "in use" if p == 7687 else None)
+        with taken:
             self.assertEqual(graph_browse.choose_port(None), 7688)
             with self.assertRaises(graph.GraphError) as caught:
                 graph_browse.choose_port(7687)
@@ -219,6 +254,72 @@ class CommandTests(unittest.TestCase):
                                        "--port", str(port))
         self.assertEqual(code, 2)
         self.assertIn(f"Port {port} on 127.0.0.1 is in use", err)
+
+    def test_a_listener_on_every_address_takes_the_port(self):
+        families = [(socket.AF_INET, "0.0.0.0")]
+        if socket.has_ipv6:
+            families.append((socket.AF_INET6, "::"))
+        for family, address in families:
+            with self.subTest(address=address), socket.socket(family) as taken:
+                try:
+                    taken.bind((address, 0))
+                except OSError:
+                    continue  # no IPv6 here
+                taken.listen(1)
+                self.assertFalse(graph_browse.port_free(taken.getsockname()[1]))
+
+    def test_a_port_the_bind_misses_but_that_answers_is_in_use(self):
+        """On BSD and macOS, SO_REUSEADDR lets a bind to 127.0.0.1 succeed beside
+        a listener on 0.0.0.0; the connect check still finds that listener."""
+        port = free_port()
+        with mock.patch.object(graph_browse, "port_answers", return_value=True):
+            self.assertFalse(graph_browse.port_free(port))
+            with self.assertRaises(graph.GraphError) as caught:
+                graph_browse.choose_port(port)
+        self.assertIn("is in use", str(caught.exception))
+
+    def test_a_port_refused_for_another_reason_is_not_called_in_use(self):
+        class Refused(socket.socket):
+            def bind(self, address):
+                raise PermissionError(errno.EACCES, "Permission denied")
+
+        with mock.patch.object(graph_browse.socket, "socket", Refused):
+            with self.assertRaises(graph.GraphError) as caught:
+                graph_browse.choose_port(80)
+            message = str(caught.exception)
+            self.assertNotIn("in use", message)
+            self.assertIn("Cannot listen on port 80 on 127.0.0.1: Permission denied "
+                          "(ports below 1024 need extra privileges)", message)
+            with self.assertRaises(graph.GraphError) as caught:
+                graph_browse.choose_port(8080)
+            self.assertNotIn("below 1024", str(caught.exception))
+            # Without --port, such ports are passed over like taken ones.
+            with self.assertRaises(graph.GraphError) as caught:
+                graph_browse.choose_port(None)
+            self.assertIn("all in use", str(caught.exception))
+
+    @LINUX_ONLY
+    def test_the_server_dies_with_browse_even_by_sigkill(self):
+        """A parent that uses `die_with_parent` is killed with SIGKILL, which
+        runs no handler; the kernel still stops the child."""
+        script = (
+            "import subprocess, sys, time\n"
+            "from countersign.graph_browse import die_with_parent\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+            "                         start_new_session=True, preexec_fn=die_with_parent())\n"
+            "print(child.pid, flush=True)\n"
+            "time.sleep(60)\n")
+        parent = subprocess.Popen([sys.executable, "-c", script], cwd=REPO,
+                                  stdout=subprocess.PIPE, text=True)
+        child = int(parent.stdout.readline())
+        parent.kill()
+        parent.wait()
+        parent.stdout.close()
+        self.assertTrue(gone(child, 10), f"process {child} outlived its parent")
+
+    def test_without_linux_there_is_no_parent_death_signal(self):
+        with mock.patch.object(graph_browse.sys, "platform", "darwin"):
+            self.assertIsNone(graph_browse.die_with_parent())
 
     def test_connections_left_in_time_wait_do_not_take_the_port(self):
         """Right after a session the port has closed connections in TIME_WAIT;
@@ -268,6 +369,9 @@ class BrowseTests(Session):
         self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
         # Its own session: a terminal's Ctrl-C reaches only browse, which stops it.
         self.assertTrue(kwargs["start_new_session"])
+        # On Linux the server is also stopped by the kernel if browse is killed outright.
+        if sys.platform.startswith("linux"):
+            self.assertTrue(callable(kwargs["preexec_fn"]))
         self.assertEqual(server.signals, [signal.SIGINT])
         self.assertIn(f"bolt://127.0.0.1:{port}", out)
         self.assertIn(f"https://browser.neo4j.io/?connectURL=bolt://neo4j@127.0.0.1:{port}", out)
@@ -508,6 +612,40 @@ class LiveTests(unittest.TestCase):
             self.assertIn("is unchanged", out)
             self.assertEqual(sha256(store), before)
             self.assertFalse(graph_browse.port_answers(port))
+
+    @LINUX_ONLY
+    def test_sigkill_to_browse_still_stops_the_server(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = os.path.join(tmp, "countersign.rl")
+            shutil.copyfile(COMMITTED, store)
+            before = sha256(store)
+            port = free_port()
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "countersign", "graph", "browse", "--graph", store,
+                 "--port", str(port)],
+                cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                start_new_session=True)
+            servers = []
+            try:
+                deadline = time.monotonic() + 60
+                while time.monotonic() < deadline:
+                    line = proc.stdout.readline()
+                    if not line or line.startswith("Press Ctrl-C"):
+                        break
+                servers = relate_serving(port)
+                self.assertEqual(len(servers), 1)
+                proc.kill()  # no handler runs
+                proc.wait()
+                self.assertTrue(gone(servers[0], 15), "relate serve outlived browse")
+            finally:
+                if proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait()
+                for pid in servers:
+                    if not gone(pid, 0.1):
+                        os.kill(pid, signal.SIGKILL)
+                proc.stdout.close()
+            self.assertEqual(sha256(store), before)
 
 
 if __name__ == "__main__":

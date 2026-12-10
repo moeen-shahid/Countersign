@@ -35,6 +35,7 @@ not import Relate's Python package at all.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import os
 import secrets
@@ -45,7 +46,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, Callable
 
 from .graph import GRAPH_ENV, GraphError, GraphUnavailable, _run, default_graph
 
@@ -132,18 +133,39 @@ def serve_env(password: str, base: dict[str, str] | None = None) -> dict[str, st
     return env
 
 
-def port_free(port: int) -> bool:
-    """Can a server bind 127.0.0.1:`port`? Connections left in TIME_WAIT by
-    the last session do not count as the port being in use (a server binds
-    past them, as `relate serve` does); a listening socket does."""
+def _port_problem(port: int) -> str | None:
+    """Why a server could not listen on 127.0.0.1:`port`, or None if it could.
+
+    "in use" when something listens there, including a listener on every
+    address (0.0.0.0 or ::), which the connect check finds on systems where the
+    bind alone would not (BSD and macOS let SO_REUSEADDR bind beside one).
+    Connections left in TIME_WAIT by the last session do not count: a server
+    binds past them, as `relate serve` does. Any other failure (such as a port
+    below 1024 without the privilege) is reported as the system words it."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         if os.name == "posix":  # on Windows the option would let a bind steal a port
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             sock.bind((HOST, port))
-        except OSError:
-            return False
-    return True
+        except OSError as error:
+            if error.errno in _IN_USE:
+                return "in use"
+            reason = error.strerror or str(error)
+            if error.errno in (errno.EACCES, errno.EPERM) and port < 1024:
+                reason += " (ports below 1024 need extra privileges)"
+            return reason
+    if port_answers(port):
+        return "in use"
+    return None
+
+
+_IN_USE = {code for code in (errno.EADDRINUSE, getattr(errno, "WSAEADDRINUSE", None))
+           if code is not None}
+
+
+def port_free(port: int) -> bool:
+    """Can a server listen on 127.0.0.1:`port`? (See `_port_problem`.)"""
+    return _port_problem(port) is None
 
 
 def choose_port(requested: int | None) -> int:
@@ -151,8 +173,12 @@ def choose_port(requested: int | None) -> int:
     if requested is not None:
         if not 1 <= requested <= 65535:
             raise GraphError(f"A port is a number from 1 to 65535, and {requested} is not.")
-        if not port_free(requested):
+        problem = _port_problem(requested)
+        if problem == "in use":
             raise GraphError(f"Port {requested} on {HOST} is in use; choose another with --port.")
+        if problem:
+            raise GraphError(f"Cannot listen on port {requested} on {HOST}: {problem}; "
+                             "choose another with --port.")
         return requested
     for port in (DEFAULT_PORT, *FALLBACK_PORTS):
         if port_free(port):
@@ -262,6 +288,32 @@ def _stop_quietly(proc: subprocess.Popen | None) -> None:
             continue
 
 
+PR_SET_PDEATHSIG = 1  # from <linux/prctl.h>
+
+
+def die_with_parent() -> Callable[[], None] | None:
+    """On Linux, a `preexec_fn` that has the kernel send the server SIGTERM
+    when this process dies, however it dies (SIGKILL and the OOM killer
+    included), so the server cannot outlive `countersign graph browse`.
+    None elsewhere, or if libc's prctl cannot be found: there, killing browse
+    with SIGKILL leaves the server running, and it has to be stopped by hand."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        import ctypes
+        prctl = ctypes.CDLL(None, use_errno=True).prctl
+    except (ImportError, OSError, AttributeError):
+        return None
+    parent = os.getpid()
+
+    def preexec() -> None:  # runs in the child, between fork and exec
+        prctl(PR_SET_PDEATHSIG, int(signal.SIGTERM), 0, 0, 0)
+        if os.getppid() != parent:  # browse died before the request took effect
+            os._exit(1)
+
+    return preexec
+
+
 def _server_said(log: Any) -> str:
     log.seek(0)
     said = log.read().decode("utf-8", "replace").strip()
@@ -297,7 +349,9 @@ def browse(graph_path: str | None, port: int | None = None, password: str | None
     # The server runs in its own session, so a Ctrl-C at the terminal reaches only
     # this process, which then stops the server and waits for it. (Sharing the
     # terminal's signal, the server could exit first and look as if it had stopped
-    # by itself.) SIGTERM and SIGHUP get the same clean stop.
+    # by itself.) SIGTERM and SIGHUP get the same clean stop. If browse is killed
+    # outright (SIGKILL), no handler runs; on Linux the kernel then sends the server
+    # SIGTERM (see die_with_parent).
     stopper = _Stopper()
     previous: dict[int, Any] = {}
     for signum in STOP_SIGNALS:
@@ -313,7 +367,8 @@ def browse(graph_path: str | None, port: int | None = None, password: str | None
                 proc = subprocess.Popen(serve_command(relate, absolute, chosen),
                                         env=serve_env(password), stdin=subprocess.DEVNULL,
                                         stdout=log, stderr=subprocess.STDOUT,
-                                        start_new_session=True)
+                                        start_new_session=True,
+                                        preexec_fn=die_with_parent())
                 if wait_until_ready(proc, chosen):
                     print("\n".join(connect_lines(shown, chosen, password)), file=out, flush=True)
                     proc.wait()
