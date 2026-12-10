@@ -133,8 +133,12 @@ def serve_env(password: str, base: dict[str, str] | None = None) -> dict[str, st
 
 
 def port_free(port: int) -> bool:
-    """Can a server bind 127.0.0.1:`port`?"""
+    """Can a server bind 127.0.0.1:`port`? Connections left in TIME_WAIT by
+    the last session do not count as the port being in use (a server binds
+    past them, as `relate serve` does); a listening socket does."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        if os.name == "posix":  # on Windows the option would let a bind steal a port
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             sock.bind((HOST, port))
         except OSError:
@@ -210,10 +214,14 @@ def connect_lines(shown_path: str, port: int, password: str) -> list[str]:
 
 
 def _stop(proc: subprocess.Popen) -> None:
+    """Ask the server to stop as Ctrl-C would; terminate, then kill, if it does not."""
     if proc.poll() is not None:
         return
     try:
-        proc.send_signal(signal.SIGINT)
+        if os.name == "posix":
+            proc.send_signal(signal.SIGINT)
+        else:  # Windows: Popen.send_signal takes no SIGINT
+            proc.terminate()
         proc.wait(timeout=STOP_SECONDS)
     except subprocess.TimeoutExpired:
         proc.terminate()
@@ -224,8 +232,34 @@ def _stop(proc: subprocess.Popen) -> None:
             proc.wait()
 
 
-def _raise_interrupt(signum: int, frame: Any) -> None:
-    raise KeyboardInterrupt
+class _Stopper:
+    """The handler for Ctrl-C, SIGTERM and SIGHUP while a server runs.
+
+    The first signal raises KeyboardInterrupt, which ends the wait; later ones
+    are ignored, so pressing Ctrl-C again (people do) cannot interrupt the stop
+    and leave the server, which runs in its own session, behind."""
+
+    def __init__(self) -> None:
+        self.stopping = False
+
+    def __call__(self, signum: int, frame: Any) -> None:
+        if self.stopping:
+            return
+        self.stopping = True
+        raise KeyboardInterrupt
+
+
+STOP_SIGNALS = tuple(getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP")
+                     if hasattr(signal, name))
+
+
+def _stop_quietly(proc: subprocess.Popen | None) -> None:
+    """`_stop`, finished even if a signal the handler lets through arrives."""
+    while proc is not None and proc.poll() is None:
+        try:
+            _stop(proc)
+        except KeyboardInterrupt:
+            continue
 
 
 def _server_said(log: Any) -> str:
@@ -264,16 +298,14 @@ def browse(graph_path: str | None, port: int | None = None, password: str | None
     # this process, which then stops the server and waits for it. (Sharing the
     # terminal's signal, the server could exit first and look as if it had stopped
     # by itself.) SIGTERM and SIGHUP get the same clean stop.
+    stopper = _Stopper()
     previous: dict[int, Any] = {}
-    for name in ("SIGTERM", "SIGHUP"):
-        signum = getattr(signal, name, None)
-        if signum is None:
-            continue
+    for signum in STOP_SIGNALS:
         try:
-            previous[signum] = signal.signal(signum, _raise_interrupt)
+            previous[signum] = signal.signal(signum, stopper)
         except ValueError:  # not the main thread
             pass
-    code = 0
+    outcome = "stopped"  # by the person; or "exited" (by itself) or "failed" (to start)
     proc = None
     try:
         with tempfile.TemporaryFile() as log:
@@ -282,25 +314,32 @@ def browse(graph_path: str | None, port: int | None = None, password: str | None
                                         env=serve_env(password), stdin=subprocess.DEVNULL,
                                         stdout=log, stderr=subprocess.STDOUT,
                                         start_new_session=True)
-                if not wait_until_ready(proc, chosen):
-                    _stop(proc)
-                    print(f"countersign graph: relate serve did not start on {HOST}:{chosen}. "
-                          f"It said:\n{_server_said(log)}", file=sys.stderr)
-                    return 2
-                print("\n".join(connect_lines(shown, chosen, password)), file=out, flush=True)
-                proc.wait()
-                print(f"countersign graph: relate serve stopped by itself (exit "
-                      f"{proc.returncode}). It said:\n{_server_said(log)}", file=sys.stderr)
-                code = 2
+                if wait_until_ready(proc, chosen):
+                    print("\n".join(connect_lines(shown, chosen, password)), file=out, flush=True)
+                    proc.wait()
+                    outcome = "exited"
+                else:
+                    outcome = "failed"
+                # From here on a signal is ignored, so the stop and the check run.
+                stopper.stopping = True
             except KeyboardInterrupt:
                 print("\nStopping ...", file=out, flush=True)
+            _stop_quietly(proc)
+            if outcome == "failed":
+                print(f"countersign graph: relate serve did not start on {HOST}:{chosen}. "
+                      f"It said:\n{_server_said(log)}", file=sys.stderr)
+                return 2
+            if outcome == "exited":
+                print(f"countersign graph: relate serve stopped by itself (exit "
+                      f"{proc.returncode}). It said:\n{_server_said(log)}", file=sys.stderr)
     finally:
-        for signum, handler in previous.items():
-            signal.signal(signum, handler)
-        if proc is not None:
-            _stop(proc)
+        stopper.stopping = True
+        _stop_quietly(proc)
         if not token_before and os.path.exists(token_file):
             os.remove(token_file)
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+    code = 2 if outcome == "exited" else 0
     after = sha256_of(absolute)
     if after == before:
         print(f"Stopped. {shown} is unchanged (sha256 {after[:16]}...).", file=out, flush=True)

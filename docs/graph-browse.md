@@ -40,7 +40,8 @@ with `RELATE_AUTH=neo4j:<password>` in the server's environment.
 * **A password for each session.** The user is `neo4j`. The password is new
   each time unless you give one with `--password`. It reaches the server
   through its environment, not its command line, so it does not show in the
-  process list. With a credential given, `relate serve` writes no
+  process list. (A password given with `--password` is on the command line of
+  `countersign graph browse` itself; leave it out to keep it off.) With a credential given, `relate serve` writes no
   `countersign.rl.auth-token` file next to the store. If one appears anyway,
   the command removes it when the server stops, and `.gitignore` ignores
   `*.auth-token`.
@@ -50,10 +51,14 @@ with `RELATE_AUTH=neo4j:<password>` in the server's environment.
 * **One way to stop.** The server runs in its own session, so Ctrl-C at the
   terminal reaches only `countersign graph browse`, which stops the server,
   waits for it and then checks the file. Closing the terminal (SIGHUP) or
-  SIGTERM stops it the same way.
+  SIGTERM stops it the same way. Once stopping has begun, pressing Ctrl-C
+  again is ignored, so the stop and the check always finish and the server is
+  never left running on its own.
 * **Port.** 7687 by default. If 7687 is taken (a local Neo4j often uses it),
   the command takes the next free port up to 7699 and prints it. If you
-  name a taken port with `--port`, the command stops and tells you.
+  name a taken port with `--port`, the command stops and tells you. A port
+  whose only use is the closed connections of a session that just ended
+  counts as free, so a new session gets the same port straight away.
 
 The guard never reads the graph, and this command writes nothing to it. What
 you see in Neo4j Browser is context for a person, the same information the
@@ -203,16 +208,18 @@ write refused: ClientError {neo4j_code: Neo.ClientError.Statement.SemanticError}
     password not in it);
   * the credential passed in the environment;
   * port choice, and a taken port refused;
-  * Ctrl-C handling, a server that does not start, and a server that stops
-    by itself;
+  * Ctrl-C, SIGTERM and SIGHUP handling, Ctrl-C pressed again while the
+    server stops, a server that does not start, and a server that stops by
+    itself;
   * token-file cleanup, and a store that changes during a session;
   * the queries contain no write clauses, and return rows on the committed
     graph (with relate-db).
 
   A live test starts the real `relate serve` on a copy of the store, performs
   a Bolt handshake, sends Ctrl-C to the process group, and checks the exit
-  code, the sha256 and that no file was left beside the store. It is skipped
-  when `relate` is not on PATH.
+  code, the sha256 and that no file was left beside the store. A second live
+  test sends Ctrl-C eight times in a row and checks the same. Both are
+  skipped when `relate` is not on PATH.
 
 ## Limits
 

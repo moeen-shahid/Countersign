@@ -220,6 +220,24 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn(f"Port {port} on 127.0.0.1 is in use", err)
 
+    def test_connections_left_in_time_wait_do_not_take_the_port(self):
+        """Right after a session the port has closed connections in TIME_WAIT;
+        `relate serve` binds past them, so the port counts as free."""
+        with socket.socket() as listener:
+            # Servers (relate serve among them) set SO_REUSEADDR, and the
+            # connections they leave in TIME_WAIT carry it.
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            port = listener.getsockname()[1]
+            client = socket.create_connection(("127.0.0.1", port))
+            served, _ = listener.accept()
+            served.close()  # the server side closes first, so its port is in TIME_WAIT
+            client.recv(1)
+            client.close()
+        if os.name == "posix":
+            self.assertTrue(graph_browse.port_free(port))
+
     def test_the_queries_only_read_and_draw_paths(self):
         self.assertEqual(len(graph_browse.QUERIES), 3)
         writes = re.compile(r"\b(CREATE|MERGE|SET|DELETE|REMOVE|DROP|LOAD|CALL)\b", re.I)
@@ -313,6 +331,74 @@ class BrowseTests(Session):
         self.assertEqual(code, 1)
         self.assertIn("changed while it was served", err)
 
+    def test_a_real_sigterm_or_sighup_stops_it_cleanly(self):
+        for name in ("SIGTERM", "SIGHUP"):
+            signum = getattr(signal, name, None)
+            if signum is None:
+                continue
+            with self.subTest(signal=name):
+                before = signal.getsignal(signum)
+                server = FakeServer(on_wait=lambda: os.kill(os.getpid(), signum))
+                code, out, err, _ = self.browse(server)
+                self.assertEqual(code, 0, err)
+                self.assertIn("Stopping ...", out)
+                self.assertIn("is unchanged", out)
+                self.assertEqual(server.signals[:1], [signal.SIGINT])
+                self.assertIs(signal.getsignal(signum), before)
+
+    def test_ctrl_c_pressed_again_while_stopping_is_ignored(self):
+        """The server is in its own session: a second Ctrl-C that cut the stop
+        short would leave it running, and skip the check of the file."""
+        before = signal.getsignal(signal.SIGINT)
+
+        class PressedTwice(FakeServer):
+            def send_signal(self, signum):
+                os.kill(os.getpid(), signal.SIGINT)  # the person presses Ctrl-C again
+                super().send_signal(signum)
+
+        server = PressedTwice(on_wait=lambda: os.kill(os.getpid(), signal.SIGINT))
+        code, out, err, _ = self.browse(server)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(server.signals, [signal.SIGINT])
+        self.assertIn("is unchanged", out)
+        self.assertIs(signal.getsignal(signal.SIGINT), before)
+
+    def test_an_interrupted_stop_is_finished(self):
+        class Slow(FakeServer):
+            interrupted = False
+
+            def wait(self, timeout=None):
+                if timeout is not None and not Slow.interrupted:
+                    Slow.interrupted = True
+                    raise KeyboardInterrupt
+                return super().wait(timeout)
+
+        server = Slow()
+        code, out, err, _ = self.browse(server)
+        self.assertEqual(code, 0, err)
+        self.assertIsNotNone(server.returncode)
+        self.assertIn("is unchanged", out)
+
+    def test_a_signal_after_the_server_stopped_by_itself_cannot_skip_the_check(self):
+        server = FakeServer(on_wait=None)
+        real_stop = graph_browse._stop
+
+        def stop_with_a_ctrl_c(proc):
+            os.kill(os.getpid(), signal.SIGINT)
+            real_stop(proc)
+
+        with mock.patch.object(graph_browse, "_stop", side_effect=stop_with_a_ctrl_c):
+            code, out, err, _ = self.browse(server)
+        self.assertEqual(code, 2)
+        self.assertIn("stopped by itself", err)
+        self.assertIn("is unchanged", out)
+
+    def test_without_posix_signals_the_server_is_terminated(self):
+        server = FakeServer()
+        with mock.patch.object(graph_browse.os, "name", "nt"):
+            graph_browse._stop(server)
+        self.assertEqual(server.signals, [signal.SIGTERM])
+
     def test_the_gitignore_covers_the_token_file(self):
         with open(os.path.join(REPO, ".gitignore")) as handle:
             self.assertIn("*.auth-token", handle.read().split())
@@ -388,6 +474,39 @@ class LiveTests(unittest.TestCase):
             self.assertIn("is unchanged", out)
             self.assertEqual(sha256(store), before)
             self.assertEqual(os.listdir(tmp), ["countersign.rl"])
+            self.assertFalse(graph_browse.port_answers(port))
+
+    def test_ctrl_c_pressed_many_times_still_stops_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = os.path.join(tmp, "countersign.rl")
+            shutil.copyfile(COMMITTED, store)
+            before = sha256(store)
+            port = free_port()
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "countersign", "graph", "browse", "--graph", store,
+                 "--port", str(port)],
+                cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                start_new_session=True)
+            try:
+                deadline = time.monotonic() + 60
+                while time.monotonic() < deadline:
+                    line = proc.stdout.readline()
+                    if not line or line.startswith("Press Ctrl-C"):
+                        break
+                for _ in range(8):
+                    os.killpg(proc.pid, signal.SIGINT)
+                    time.sleep(0.01)
+                out, err = proc.communicate(timeout=30)
+            finally:
+                if proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.communicate()
+                proc.stdout.close()
+                proc.stderr.close()
+            self.assertEqual(proc.returncode, 0, err)
+            self.assertEqual(err, "")
+            self.assertIn("is unchanged", out)
+            self.assertEqual(sha256(store), before)
             self.assertFalse(graph_browse.port_answers(port))
 
 
