@@ -13,7 +13,10 @@ dependencies = []
 
 [project.optional-dependencies]
 # The audit-log graph (countersign graph, the console's Connections panel). Nothing else needs it.
-graph = ["relate-db>=1.6"]
+# Pinned to the tested minor version: graph/countersign.rl was written by relate-db 1.6.0
+# (storage format 9) and tests/test_graph*.py were run against it. A later release may
+# change the file format or the Cypher it accepts; widen the bound after the suite passes.
+graph = ["relate-db>=1.6,<1.7"]
 
 [project.scripts]
 countersign = "countersign.__main__:main"
