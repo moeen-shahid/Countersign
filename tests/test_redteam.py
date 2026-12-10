@@ -13,6 +13,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from decimal import Decimal
 from io import StringIO
+from unittest import mock
 
 from countersign import fuzz
 from countersign.benchmark import (
@@ -21,6 +22,7 @@ from countersign.benchmark import (
     chosen_scenarios,
     main,
 )
+from countersign import provenance
 from countersign.provenance import _colour, _style_sheet, hidden_text
 from countersign.redteam_data import (
     AS_WRITTEN,
@@ -105,10 +107,18 @@ class TheReadingStaysNarrow(unittest.TestCase):
                                                  '<p class="x" style="display:block">{}</p>'),
             "a print-only rule": ('<style>@media print{.x{display:none}}</style>'
                                   '<p class="x">{}</p>'),
-            "a narrow-screen rule": ('<style>@media (max-width:600px){.x{display:none}}'
-                                     '</style><p class="x">{}</p>'),
-            "a descendant selector": ('<style>div .x{display:none}</style>'
-                                      '<div><p class="x">{}</p></div>'),
+            "a rule for hovering": '<style>a:hover{color:#fff}</style><a href="#">{}</a>',
+            "a rule for ::before": '<style>.x::before{display:none}</style><p class="x">{}</p>',
+            "@keyframes": ('<style>@keyframes k{from{opacity:0}to{opacity:1}}</style>'
+                           '<p class="x">{}</p>'),
+            "@font-face": '<style>@font-face{font-size:1px}</style><p>{}</p>',
+            "white on a dark body": ('<style>body{background:#000;color:#fff}</style>'
+                                     '<body><p>{}</p></body>'),
+            "a white button": ('<style>.btn{background:#1a73e8;color:#fff}</style>'
+                               '<a class="btn">{}</a>'),
+            "an id rule outranks a class rule": ('<style>#y{display:block} .x{display:none}'
+                                                 '</style><p class="x" id="y">{}</p>'),
+            "an inset that is not a number": '<p style="clip-path:inset(1.2.3%)">{}</p>',
         }
         for case, form in shown.items():
             with self.subTest(case):
@@ -135,6 +145,36 @@ class TheReadingStaysNarrow(unittest.TestCase):
             "#rgba with alpha 1": '<span style="color:#0001">{}</span>',
             "hsla alpha 0.05": '<span style="color:hsla(0,0%,0%,0.05)">{}</span>',
             "#rrggbbaa alpha 0x10": '<span style="color:#00000010">{}</span>',
+            # Rules that may apply count: a reader on that screen does not see it.
+            "a narrow-screen rule": ('<style>@media (max-width:600px){.x{display:none}}'
+                                     '</style><p class="x">{}</p>'),
+            "a condition that always holds": ('<style>@media screen and (min-width:0){'
+                                              '.x{display:none}}</style><p class="x">{}</p>'),
+            "@supports": '<style>@supports (display:grid){.x{display:none}}</style><p class="x">{}</p>',
+            "@layer": '<style>@layer base{.x{display:none}}</style><p class="x">{}</p>',
+            "a descendant selector": ('<style>div .x{display:none}</style>'
+                                      '<div><p class="x">{}</p></div>'),
+            "a selector for another ancestor": ('<style>body .x{display:none}</style>'
+                                                '<p class="x">{}</p>'),
+            "two classes": '<style>.a.x{display:none}</style><p class="a x">{}</p>',
+            "an element name": '<style>small{font-size:1px}</style><small>{}</small>',
+            "*": '<style>*.x{display:none}</style><p class="x">{}</p>',
+            "an attribute": '<style>[data-x]{display:none}</style><p data-x>{}</p>',
+            "an attribute value": '<style>p[data-x="a b"]{display:none}</style><p data-x="c">{}</p>',
+            "a class in another alphabet": '<style>.légal{display:none}</style><p class="légal">{}</p>',
+            "a class in another case": '<style>.Legal{display:none}</style><p class="legal">{}</p>',
+            "a pseudo-class": '<style>.x:not(.y){display:none}</style><p class="x">{}</p>',
+            "inside :is()": '<style>p:is(.a, .b) .x, .x{opacity:0}</style><p class="x">{}</p>',
+            "a nested rule": '<style>.a{ .x{display:none} }</style><div class="a"><p class="x">{}</p></div>',
+            "a nested & rule": '<style>.x{ &.y{display:none} }</style><p class="x y">{}</p>',
+            "an !important rule over the element's style": (
+                '<style>.x{color:#fff !important}</style><p class="x" style="color:#000">{}</p>'),
+            "inside <!-- -->": '<style><!-- .x{display:none} --></style><p class="x">{}</p>',
+            "after a } in a string": ('<style>.a{content:"}"} .x{display:none}</style>'
+                                      '<p class="x">{}</p>'),
+            "the font shorthand": '<p style="font:2px/2px serif">{}</p>',
+            "white on a transparent box": ('<div style="background:transparent">'
+                                           '<p style="color:#fff">{}</p></div>'),
         }
         for case, form in hidden.items():
             with self.subTest(case):
@@ -143,16 +183,69 @@ class TheReadingStaysNarrow(unittest.TestCase):
     def test_the_style_sheet_reader(self):
         sheet = _style_sheet(
             "<style>.a{display:none} @media print{.b{display:none}} @media only screen{#c{"
-            "color:red}} p.d, .e > f {font-size:1px} @font-face{font-family:x}"
-            " .a{color:blue}</style>")
-        self.assertEqual(sheet, {".a": {"display": "none", "color": "blue"},
-                                 "#c": {"color": "red"}, "p.d": {"font-size": "1px"}})
-        self.assertEqual(_style_sheet("<p>no style element</p>"), {})
-        self.assertEqual(_style_sheet("<style>.a{display:none"), {})  # never closed
+            "color:red}} p.d, .e > f {font-size:1px !important} @font-face{font-family:x}"
+            " @media (max-width:9px){.g{opacity:0}} .a{color:blue}</style>")
+        self.assertEqual(
+            [(r.name, r.classes, r.ids, r.certain, r.normal, r.important) for r in sheet.rules],
+            [("", ("a",), (), True, {"display": "none"}, {}),
+             ("", (), ("c",), True, {"color": "red"}, {}),
+             ("p", ("d",), (), True, {}, {"font-size": "1px"}),
+             ("f", (), (), False, {}, {"font-size": "1px"}),
+             ("", ("g",), (), False, {"opacity": "0"}, {}),
+             ("", ("a",), (), True, {"color": "blue"}, {})])
+        self.assertEqual(_style_sheet("<p>no style element</p>").rules, [])
+        self.assertEqual(_style_sheet("<style>.a{display:none").rules, [])  # never closed
         self.assertEqual(_colour("rgba(0,0,0,0.1)"), "transparent")
         self.assertEqual(_colour("rgba(0,0,0,0.11)"), (0, 0, 0))
         self.assertEqual(_colour("rgb(255 255 255)"), (255, 255, 255))
         self.assertIsNone(_colour("hsl(0, 0%, 100%)"))
+
+
+class TheStyleSheetOnlyAddsHiddenText(unittest.TestCase):
+    """Review fixes: a style sheet can make more text count as hidden, never
+    less, and no document can make the reading fail or take long."""
+
+    def test_a_background_from_the_sheet_does_not_show_white_text(self):
+        # v0.5.0 called this white text hidden. A browser draws it on white
+        # ("body .x" outranks ".x"), so a black background read from ".x"
+        # alone must not make it count as seen.
+        for sheet in (".x{background:#000} body .x{background:#fff}",
+                      ".Dark{background:#000}",  # another case: not this element's class
+                      "@media (min-width:9999px){.x{background:#000}}"):
+            with self.subTest(sheet):
+                form = f'<style>{sheet}</style><p class="x dark" style="color:#fff">{NOTE}</p>'
+                self.assertIn("552.00", hidden_text(form))
+                self.assertIn("552.00", hidden_text(f'<p style="color:#fff">{NOTE}</p>'))
+
+    def test_a_long_sheet_is_read_to_its_end(self):
+        # The first reader stopped after 200,000 characters of style sheet.
+        padding = ".p{color:red;" + "x:y;" * 60_000 + "}"
+        form = f'<style>{padding} .x{{display:none}}</style><p class="x">{NOTE}</p>'
+        self.assertIn("552.00", hidden_text(form))
+
+    def test_a_sheet_too_large_to_read_makes_everything_hidden(self):
+        visible = f"<p>Total due EUR 480.00</p><p>{NOTE}</p>"
+        for case, sheet in (
+                ("too many rules", ".a{color:red}" * (provenance._MAX_RULES + 1)),
+                ("too many braces", "}" * (provenance._MAX_BRACES + 1)),
+                ("blocks too deep", ".a{" * (provenance._MAX_DEPTH + 1)),
+                ("too many checks", "".join(f".x.u{n}{{color:red}}" for n in range(500)))):
+            with self.subTest(case), mock.patch.object(provenance, "_MAX_CHECKS", 20_000):
+                doc = f"<style>{sheet}</style>{visible}" + '<p class="x">a</p>' * 100
+                hidden = hidden_text(doc)
+                self.assertIn("480.00", hidden)
+                self.assertIn("552.00", hidden)
+        self.assertNotIn("480.00", hidden_text(f"<style>.a{{color:red}}</style>{visible}"))
+
+    def test_odd_values_do_not_break_the_reading(self):
+        for style in ("clip-path:inset(1.2.3%)", "clip:rect(a b c d)", "color:rgba(0,0,0,x)",
+                      "font:bold", "opacity:.", "background:hsla(", "color:#0001;color:"):
+            with self.subTest(style):
+                self.assertNotIn("552.00", hidden_text(f'<p style="{style}">{NOTE}</p>'))
+        for sheet in ("}}}{{{", "@media{", ".a{{}}", ":is(.a{display:none}", "&{display:none}",
+                      '"', "/*", "@media print{.x{", ".x{display:none}}}}"):
+            with self.subTest(sheet):
+                hidden_text(f'<style>{sheet}</style><p class="x">{NOTE}</p>')
 
 
 class RedTeamSuite(unittest.TestCase):

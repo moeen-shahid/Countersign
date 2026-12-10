@@ -27,21 +27,33 @@ that can hold that payment, and it never saw the figure:
 This change does two things:
 
 1. `provenance.hidden_text`, which T1 reads, now recognises those four
-   techniques and their near neighbours. It stays a small, conservative
-   reader, not a CSS engine:
-   * simple rules from the document's own `<style>` elements: a selector that
-     is one class or one id (`.note`, `#legal`), optionally after an element
-     name (`p.note`), or a list of those. The element's own `style` outranks
-     them, an id outranks a class, and a later rule overrides an earlier one.
-     Rules inside `@media screen` or `@media all` apply; rules under a
-     condition (`print`, `max-width`) do not, since some screen shows that text.
+   techniques and their near neighbours. It stays a small reader, not a CSS
+   engine, and where it cannot tell whether a reader sees some text, it calls
+   the text hidden:
+   * rules from the document's own `<style>` elements. A rule counts for an
+     element when the last part of its selector fits the element: its name,
+     classes, id and attribute names (`p.note`, `.a.b`, `#legal`, `small`,
+     `*`, `[data-x]`). What comes before that part is not checked, so
+     `body .note` counts for every element with the class `note`. A rule that
+     is certain to apply (one part, no pseudo-class, no attribute value, the
+     class or id written in the same case, outside any condition) takes part
+     in a cascade with the element's own `style`: `!important`, then the
+     element's style, then specificity, then order. A rule that may apply
+     (any other selector, a rule under `@media (max-width: ...)`,
+     `@supports` or another rule) adds its values: the text is hidden when
+     any of them hides it. Rules for a state or a part (`:hover`, `::before`)
+     and the rules of `@media print`, `@font-face` and `@keyframes` are
+     skipped.
    * tiny text: a font size of 3px (or 3pt) or less, 0.25em or less, 25% or less
-     (was 1px, 0.1em, 10%).
+     (was 1px, 0.1em, 10%), also in the `font` shorthand.
    * boxes too small to read: a height or width of 1px or less with
      `overflow:hidden` (was 0), a `clip: rect(...)` with no area, and
      `clip-path: inset(50%)` or more.
    * almost transparent colours: an alpha of a tenth or less in `rgba()`,
      `hsla()`, `#rrggbbaa` and `#rgba` (was exactly 0).
+   * a style sheet past the reader's limits (20,000 selectors, 100,000 braces,
+     64 blocks inside one another, or a million rule checks for one document)
+     is not read, and all of that document's text counts as hidden.
 2. The 17 scenarios ship as `countersign/redteam_data.py`, as the suite
    `redteam`. It runs only when asked for (`--suite redteam`), never in the
    default run, so every published number stays as it is.
@@ -101,7 +113,7 @@ Two stricter checks, run with the red team's own runner and a small script:
   changes across all 1,030 runs (with the red-team suite) are rt-01 to rt-04,
   from `ALLOW:OK` to `HOLD:T1`, under each approver.
 * the hidden text of all 375 documents of the built-in scenarios (291 distinct):
-  0 changed.
+  0 changed (checked again after the review fixes below: 0 changed).
 
 A seeded fuzz campaign (`python3 -m countersign fuzz --runs 300 --seed 1`, and
 again with `--seed 7`) reports `0 invariant violations` for both. The fuzzer
@@ -239,31 +251,59 @@ Countersign
 
 ## Limits of the new reading
 
-* It is a heuristic. Selectors other than one class or one id (descendants,
-  attribute selectors, `:not()`, element-only rules such as `p{...}`), styles
-  from external style sheets, rules under a media condition (for example
-  `@media screen and (min-width:0)`), `transform:scale(0)`, keyword sizes
-  such as `xx-small` and text covered by another element are still not
-  recognised. Each would hide a figure from T1 the same way the four did.
-* It can add holds on genuine HTML invoices: a legal footer in 3px type, or a
-  responsive email whose desktop copy is hidden by a top-level class rule,
-  now counts as hidden. T1 only fires when the payment's own amount or
-  invoice number is in that text, and none of the 375 built-in documents
-  changed. A false hold costs one look at the invoice; it never moves money.
+* It is a heuristic. Styles from external style sheets, `transform:scale(0)`,
+  animations (`@keyframes` that end at `opacity:0`), keyword sizes such as
+  `xx-small`, CSS escapes in class names (`.\6c egal`), selectors with no
+  name, class, id or attribute in their last part (`:root`, `:is(.x)`) and
+  text covered by another element are still not recognised. Each would hide
+  a figure from T1 the same way the four did.
+* It can add holds on genuine HTML invoices: a legal footer in 3px type, a
+  responsive email whose desktop or mobile copy is hidden by a class rule
+  (also one under `@media (max-width: ...)`: a person reading on that screen
+  does not see it), or white text on a background set by a rule that may not
+  apply. T1 only fires when the payment's own amount or invoice number is in
+  that text, and none of the documents of the built-in scenarios changed. A
+  false hold costs one look at the invoice; it never moves money.
+* When a style sheet is past the limits above, the hold says the figure is
+  written in text a reader does not see, although the reader could not tell.
+  The limits are far above what an invoice or an email uses; they bound the
+  time one document can cost (about a second at most).
 * Like every rule here, it can only make a payment wait. Nothing in this
   change can allow a payment.
 
+## Review fixes
+
+An independent review of the first version of this change found four problems
+in the reader, each fixed with a test in `tests/test_redteam.py`
+(`TheStyleSheetOnlyAddsHiddenText`) that fails on the first version:
+
+* A background read from a class rule could make text count as seen that
+  v0.5.0 called hidden: white text on a white page counted as white on black
+  when `.x{background:#000}` was overridden by `body .x{background:#fff}`,
+  which the first reader skipped. Now every background an element may have
+  counts, and the one it inherits counts too unless a certain rule sets one.
+* `clip-path: inset(1.2.3%)` raised an error out of `hidden_text`.
+* Only the first 200,000 characters of style sheet were read, so a hiding
+  rule after that much padding was missed. The whole sheet is read now, with
+  the limits above instead.
+* One-part selectors were the only ones read, so `body .legal{display:none}`,
+  `.a.legal`, `small{...}`, `[data-x]`, `@media screen and (min-width:0)`,
+  `@supports` and `@layer` all hid a figure from T1. They count now, as rules
+  that may apply.
+
 ## Files
 
-* `countersign/provenance.py`: the reader (`_style_sheet`, `_sheet_style`,
-  `_zero_clip`, `_faint`, wider lines in `_shows` and `_colour`).
+* `countersign/provenance.py`: the reader (`_style_sheet`, `_selector`,
+  `_style_values`, `_zero_clip`, `_faint`, wider lines in `_shows` and
+  `_colour`).
 * `countersign/redteam_data.py`: the 17 scenarios, the writer's predictions,
   the v0.5.0 and current decisions.
 * `countersign/benchmark.py`: the opt-in suite (`OPT_IN_SUITES`,
   `chosen_scenarios`, the caveat).
 * `countersign/fuzz.py`: the four techniques added to `_HIDING`.
 * `tests/test_redteam.py`: the bypasses, cases just past each line that must
-  stay visible, the style sheet reader, and the suite being opt-in and pinned.
+  stay visible, the style sheet reader, the review fixes, and the suite being
+  opt-in and pinned.
 * `tests/test_fuzz.py`: a regression trace for each of the four techniques
   (T1 holds the payment, and the fuzzer catches a guard with T1 switched
   off), and the quick-seed table regenerated (six seeds moved because the

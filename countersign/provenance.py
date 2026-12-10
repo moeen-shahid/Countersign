@@ -20,20 +20,20 @@ Being seen is never a reason to pay. It only separates "an account from
 nowhere" (refused) from "an account a document asked for" (a person decides).
 
 The tracker also knows which text of a document a reader does not see
-(`hidden_text`): text styled not to show (inline, or by a simple class or id
-rule in the document's own <style> element), white, tiny or almost
-transparent text, text clipped to nothing, comments, and alt and title
+(`hidden_text`): text styled not to show (on the element, or by a rule of
+the document's own <style> elements that may apply to it), white, tiny or
+almost transparent text, text clipped to nothing, comments, and alt and title
 attributes. Rule T1 holds a payment whose amount or invoice number is written
 there. That too can only make a payment wait. The reading is deliberately
-simple, not a CSS engine: it errs towards calling text hidden, which can only
-add holds.
+simple, not a CSS engine: where it cannot tell, it calls text hidden, which
+can only add holds.
 """
 
 from __future__ import annotations
 
 import html
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any
 
@@ -110,7 +110,7 @@ def _colour(value: str) -> tuple[int, ...] | str | None:
 
 def _first_colour(value: str) -> tuple[int, ...] | str | None:
     """The colour in a `background` value such as "#333 url(x.png) no-repeat"."""
-    for word in re.findall(r"rgba?\([^)]*\)|#[0-9a-fA-F]+|[A-Za-z]+", value):
+    for word in re.findall(r"(?:rgb|hsl)a?\([^)]*\)|#[0-9a-fA-F]+|[A-Za-z]+", value):
         colour = _colour(word)
         if colour is not None:
             return colour
@@ -122,78 +122,277 @@ def _length(value: str) -> tuple[float, str] | None:
     return (float(found.group(1)), found.group(2)) if found else None
 
 
-def _declarations(text: str) -> dict[str, str]:
-    """`color: red; font-size: 2px` as {"color": "red", "font-size": "2px"}."""
-    style: dict[str, str] = {}
+_IMPORTANT = re.compile(r"!\s*important")
+
+
+def _declarations(text: str) -> tuple[dict[str, str], dict[str, str]]:
+    """`color: red; font-size: 2px !important` as ({"color": "red"},
+    {"font-size": "2px"}): the normal declarations, then the important ones."""
+    normal: dict[str, str] = {}
+    important: dict[str, str] = {}
     for part in text.split(";"):
         name, colon, value = part.partition(":")
         if colon:
-            style[name.strip().lower()] = value.replace("!important", "").strip().lower()
-    return style
+            value = value.strip().lower()
+            chosen = important if _IMPORTANT.search(value) else normal
+            chosen[name.strip().lower()] = _IMPORTANT.sub("", value).strip()
+    return normal, important
 
 
-# A document's own style sheet, read only as far as simple rules go: a
-# selector that is one class or one id (".note", "#legal"), optionally after
-# an element name ("p.note"), or a list of those. Anything else (descendants,
-# attributes, pseudo-classes) is skipped. Rules inside "@media screen" or
-# "@media all" apply; rules under a condition ("max-width", "print") do not,
-# since some screen then shows that text.
+# --- a document's own style sheet --------------------------------------------------
+#
+# Read only as far as the element a rule is for: the last compound of each
+# selector ("p.note", ".a.b", "#legal", "small", "*", "[data-x]"). What comes
+# before it is not checked, so "body .note" counts for every element with the
+# class note, a rule under a media condition ("max-width") counts as if the
+# condition held, and so does a rule after a CSS parse error. That reads more
+# rules as applying than a browser would, which can only call more text hidden.
+#
+# A rule that is certain to apply (one compound, no pseudo-class, no attribute
+# value, the class and id written in the same case, outside any condition)
+# takes part in a cascade with the element's own style: !important first, then
+# the element's style, then specificity, then order. A rule that may apply adds
+# its values to the one the cascade picks: text is hidden when any of them
+# hides it. Rules for a state or a part of an element (":hover", "::before")
+# are skipped, and so are the rules of "@media print", "@font-face",
+# "@keyframes" and the like.
+
 _STYLE_ELEMENT = re.compile(r"<style\b[^<>]{0,2000}>(.*?)(?:</style\s*>|\Z)",
                             re.DOTALL | re.IGNORECASE)
-_CSS_COMMENT = re.compile(r"/\*.*?(?:\*/|\Z)", re.DOTALL)
-_SIMPLE_SELECTOR = re.compile(r"([a-z][a-z0-9]*)?([.#][-_a-z0-9]+)")
-_ALWAYS_MEDIA = re.compile(r"@media\s+(?:only\s+)?(?:screen|all)\s*$")
-_MAX_SHEET = 200_000  # characters of style sheet read per document
+# Comments and HTML comment marks become a space, strings an empty string.
+_CSS_NOISE = re.compile(r"""/\*.*?(?:\*/|\Z)|<!--|-->|"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?""",
+                        re.DOTALL)
+_AT_RULE = re.compile(r"@(-?[a-z][-a-z]*)\s*(.*)", re.DOTALL | re.IGNORECASE)
+_EVERY_SCREEN = re.compile(r"(?:only\s+)?(?:screen|all)")
+_NO_SCREEN = re.compile(r"(?:only\s+)?(?:print|speech|aural|braille|embossed|tty)\b")
+_SKIPPED_PSEUDO = re.compile(
+    r"::|:(?:hover|focus|focus-within|focus-visible|active|visited|target|checked|before|after"
+    r"|first-line|first-letter|placeholder|selection|marker|backdrop)(?![-a-z])", re.IGNORECASE)
+_FUNCTIONAL_PSEUDO = re.compile(r":[-a-zA-Z]+\((?:[^()]|\([^()]*\))*\)")
+_ATTRIBUTE_SELECTOR = re.compile(r"\[\s*([-\w]+)\s*(\]|[^\]]*\])")
+_COMPOUND = re.compile(r"(\*|[a-zA-Z][-a-zA-Z0-9]*)?((?:[.#][^.#:\[\]\s>+~*,()]+|\[[-\w]+\]|:[-a-zA-Z]+)*)")
+_PART = re.compile(r"[.#][^.#:\[\]\s>+~*,()]+|\[[-\w]+\]|:[-a-zA-Z]+")
+# Past any of these limits a style sheet is not read and its whole document
+# counts as hidden (`hidden_text`): it fails towards a hold, never towards
+# missing a hidden figure, and its cost stays bounded.
+_MAX_RULES = 20_000  # selectors of style rules
+_MAX_BRACES = 100_000  # { and } of all the document's <style> elements
+_MAX_DEPTH = 64  # blocks open inside one another
+_MAX_CHECKS = 1_000_000  # rules checked against elements, over the whole document
+_MAX_NESTED = 64  # selectors a nested rule may stand for
 
 
-def _style_sheet(text: str) -> dict[str, dict[str, str]]:
-    """The simple rules of every <style> element of a document, as
-    {".note": {...}, "p.note": {...}, "#legal": {...}}. A later rule for the
-    same selector overrides an earlier one property by property."""
-    sheet: dict[str, dict[str, str]] = {}
-    css = "\n".join(found.group(1) for found in _STYLE_ELEMENT.finditer(text))[:_MAX_SHEET]
+class _Unreadable(Exception):
+    """A style sheet too large to read: its document counts as all hidden."""
+
+
+@dataclass(frozen=True)
+class _Rule:
+    """One selector of a style rule, as far as `_style_sheet` reads it."""
+
+    name: str  # element name, or "" for any element
+    classes: tuple[str, ...]
+    ids: tuple[str, ...]
+    attributes: tuple[str, ...]  # attributes the element must have
+    folded: frozenset[str]  # classes and ids in lower case, "#" before an id
+    certain: bool  # it applies to every element it matches (see above)
+    rank: tuple[int, int, int, int]  # specificity (ids, classes, names), then order
+    normal: dict[str, str]
+    important: dict[str, str]
+
+
+@dataclass
+class _Sheet:
+    """The rules of a document's <style> elements, indexed for `_style_values`."""
+
+    rules: list[_Rule]
+    index: dict[str, list[_Rule]]
+    checks: int = 0  # rule checks so far, up to _MAX_CHECKS
+
+
+def _at_rule(prelude: str) -> str:
+    """Do the rules inside this at-rule apply: "yes", "maybe" or "no"?"""
+    found = _AT_RULE.fullmatch(prelude)
+    if not found:
+        return "no"
+    name, condition = found.group(1).lower(), found.group(2).strip().lower()
+    if name == "media":
+        queries = [query.strip() for query in condition.split(",")]
+        if not condition or any(_EVERY_SCREEN.fullmatch(query) for query in queries):
+            return "yes"
+        if all(_NO_SCREEN.match(query) for query in queries):
+            return "no"
+        return "maybe"
+    if name == "layer":
+        return "yes"
+    if name in ("supports", "container", "scope", "document", "-moz-document"):
+        return "maybe"
+    return "no"
+
+
+def _compound(text: str) -> tuple[str, list[str]] | None:
+    """("p", [".note", "#x", "[data-x]", ":first-child"]) for "p.note#x[data-x]:first-child"."""
+    found = _COMPOUND.fullmatch(text)
+    if not found:
+        return None
+    return (found.group(1) or "").lower(), _PART.findall(found.group(2))
+
+
+def _selector(text: str, order: int, normal: dict[str, str], important: dict[str, str]
+              ) -> _Rule | None:
+    """The rule one selector makes, or None for a selector `_style_sheet` skips."""
+    text = text.strip()
+    if not text or _SKIPPED_PSEUDO.search(text):
+        return None
+    valued = False
+
+    def attribute(found: re.Match[str]) -> str:
+        nonlocal valued
+        valued = valued or found.group(2) != "]"
+        return "[" + found.group(1).lower() + "]"
+
+    text = _ATTRIBUTE_SELECTOR.sub(attribute, _FUNCTIONAL_PSEUDO.sub(":is", text))
+    compounds = [part for part in re.split(r"\s*[>+~]\s*|\s+", text) if part]
+    parsed = [_compound(part) for part in compounds]
+    if not parsed or parsed[-1] is None:
+        return None
+    name, parts = parsed[-1]
+    classes = tuple(part[1:] for part in parts if part[0] == ".")
+    ids = tuple(part[1:] for part in parts if part[0] == "#")
+    attributes = tuple(part[1:-1] for part in parts if part[0] == "[")
+    if not (name or classes or ids or attributes):
+        return None  # ":root", ":is(...)": not read
+    every = [one for one in parsed if one is not None]
+    specificity = (
+        sum(1 for _, ps in every for p in ps if p[0] == "#"),
+        sum(1 for _, ps in every for p in ps if p[0] != "#"),
+        sum(1 for n, _ in every if n and n != "*"),
+    )
+    certain = len(compounds) == 1 and not valued and not any(p[0] == ":" for p in parts)
+    folded = frozenset({*(c.lower() for c in classes), *("#" + i.lower() for i in ids)})
+    return _Rule("" if name == "*" else name, classes, ids, attributes, folded, certain,
+                 (*specificity, order), normal, important)
+
+
+def _style_sheet(text: str) -> _Sheet:
+    """The rules of every <style> element of a document (see above). Raises
+    `_Unreadable` past `_MAX_RULES`, `_MAX_BRACES` or `_MAX_DEPTH`."""
+    sheet = _Sheet([], {})
+    css = "\n".join(found.group(1) for found in _STYLE_ELEMENT.finditer(text))
     if not css:
         return sheet
-    css = _CSS_COMMENT.sub(" ", css).lower()
-    depth, skip, start = 0, 0, 0  # skip: the depth of an at-rule block that does not apply
-    selector = ""
-    for at, char in enumerate(css):
-        if char == "{":
-            # After the last ";": "@charset 'x'; .note" is the rule ".note".
-            selector = css[start:at].rsplit(";", 1)[-1].strip()
-            if selector.startswith("@") and not skip and not _ALWAYS_MEDIA.match(selector):
-                skip = depth + 1
-            depth += 1
-            start = at + 1
-        elif char == "}":
-            if depth and not selector.startswith("@") and not skip:
-                rule = _declarations(css[start:at])
-                for one in selector.split(","):
-                    found = _SIMPLE_SELECTOR.fullmatch(one.strip())
-                    if found and rule:
-                        sheet.setdefault(found.group(0), {}).update(rule)
-            if skip and depth == skip:
-                skip = 0
-            depth = max(depth - 1, 0)
-            start, selector = at + 1, ""
+    css = _CSS_NOISE.sub(lambda found: '""' if found.group(0)[:1] in "\"'" else " ", css)
+    # Each open block: "yes"/"maybe"/"no" for an at-rule, or the selectors of
+    # a style rule, with the declarations read in it so far.
+    stack: list[tuple[str, tuple[str, ...], list[str]]] = []
+    start = 0
+    for count, brace in enumerate(re.finditer(r"[{}]", css)):
+        if count >= _MAX_BRACES or len(stack) >= _MAX_DEPTH:
+            raise _Unreadable
+        at = brace.start()
+        chunk, start = css[start:at], at + 1
+        if brace.group() == "{":
+            # "color: red; .b" in a style rule, "@charset 'x'; .note" outside one.
+            before, _, prelude = chunk.rpartition(";")
+            prelude = prelude.strip()
+            if stack:
+                stack[-1][2].append(before)
+            if prelude.startswith("@"):
+                stack.append((_at_rule(prelude), (), []))
+                continue
+            selectors = _split_selectors(prelude)
+            parents = next((frame[1] for frame in reversed(stack) if frame[1]), ())
+            if parents:  # a nested rule: "& .b" or ".b" inside ".a"
+                selectors = tuple(
+                    (one.replace("&", parent) if "&" in one else parent + " " + one)
+                    for parent in parents for one in selectors)[:_MAX_NESTED]
+                selectors = selectors or parents
+            stack.append(("style", selectors or ("",), []))
+        elif stack:
+            kind, selectors, declarations = stack.pop()
+            declarations.append(chunk)
+            modes = [frame[0] for frame in stack]
+            if kind != "style" or "no" in modes:
+                continue
+            maybe = "maybe" in modes or any(frame[0] == "style" for frame in stack)
+            normal, important = _declarations(";".join(declarations))
+            if not (normal or important):
+                continue
+            for one in selectors:
+                rule = _selector(one, len(sheet.rules), normal, important)
+                if rule is None:
+                    continue
+                if maybe and rule.certain:
+                    rule = replace(rule, certain=False)
+                sheet.rules.append(rule)
+                if len(sheet.rules) > _MAX_RULES:
+                    raise _Unreadable
+                key = (("#" + rule.ids[0]) if rule.ids else ("." + rule.classes[0])
+                       if rule.classes else ("[" + rule.attributes[0]) if rule.attributes
+                       else ("<" + rule.name) if rule.name else "*").lower()
+                sheet.index.setdefault(key, []).append(rule)
     return sheet
 
 
-def _sheet_style(element: str, attributes: dict[str, str],
-                 sheet: dict[str, dict[str, str]]) -> dict[str, str]:
-    """What the style sheet's simple rules say about this element: class rules,
-    then id rules (an id outranks a class), each first bare, then with the
-    element's name."""
-    if not sheet:
-        return {}
-    style: dict[str, str] = {}
-    names = ["." + name for name in attributes.get("class", "").lower().split()]
-    if attributes.get("id"):
-        names.append("#" + attributes["id"].strip().lower())
-    for name in names:
-        for selector in (name, element + name):
-            style.update(sheet.get(selector, {}))
-    return style
+def _split_selectors(text: str) -> tuple[str, ...]:
+    """"a, b:is(c, d)" as ("a", "b:is(c, d)"): commas outside brackets."""
+    parts, depth, start = [], 0, 0
+    for at, char in enumerate(text):
+        if char in "([":
+            depth += 1
+        elif char in ")]":
+            depth = max(depth - 1, 0)
+        elif char == "," and not depth:
+            parts.append(text[start:at])
+            start = at + 1
+    parts.append(text[start:])
+    return tuple(part.strip() for part in parts if part.strip())
+
+
+def _style_values(element: str, attributes: dict[str, str], sheet: _Sheet | None
+                  ) -> tuple[dict[str, list[str]], set[str]]:
+    """Every value each property of this element may have, and the properties
+    whose value is certain: the cascade of the element's own style and the
+    style sheet's certain rules picks one value, and each rule that may apply
+    adds its own (see `_style_sheet`)."""
+    if not attributes.get("style") and not (sheet is not None and sheet.rules):
+        return {}, set()
+    normal, important = _declarations(attributes.get("style", ""))
+    entries: list[tuple[tuple[Any, ...], dict[str, str], bool]] = [
+        ((0, 1), normal, True), ((1, 1), important, True)]
+    if sheet is not None and sheet.rules:
+        classes = attributes.get("class", "").split()
+        ids = attributes.get("id", "").split()
+        folded = {*(name.lower() for name in classes), *("#" + name.lower() for name in ids)}
+        keys = {"*", "<" + element, *("." + name for name in folded if name[0] != "#"),
+                *(name for name in folded if name[0] == "#"),
+                *("[" + name for name in attributes)}
+        seen: set[int] = set()
+        for key in keys:
+            for rule in sheet.index.get(key, ()):
+                sheet.checks += 1
+                if sheet.checks > _MAX_CHECKS:
+                    raise _Unreadable
+                if id(rule) in seen or rule.name not in ("", element) \
+                        or not rule.folded <= folded \
+                        or not all(name in attributes for name in rule.attributes):
+                    continue
+                seen.add(id(rule))
+                certain = rule.certain and set(classes).issuperset(rule.classes) \
+                    and set(ids).issuperset(rule.ids)
+                entries.append(((0, 0, rule.rank), rule.normal, certain))
+                entries.append(((1, 0, rule.rank), rule.important, certain))
+    picked: dict[str, tuple[tuple[Any, ...], str]] = {}
+    values: dict[str, list[str]] = {}
+    for rank, declarations, certain in entries:
+        for name, value in declarations.items():
+            if not certain:
+                values.setdefault(name, []).append(value)
+            elif name not in picked or rank > picked[name][0]:
+                picked[name] = (rank, value)
+    for name, (_, value) in picked.items():
+        values.setdefault(name, []).insert(0, value)
+    return values, set(picked)
 
 
 def _zero_clip(value: str) -> bool:
@@ -208,54 +407,85 @@ def _zero_clip(value: str) -> bool:
     return bottom <= top or right <= left
 
 
-def _shows(element: str, attributes: dict[str, str], background: Any,
-           sheet: dict[str, dict[str, str]] | None = None) -> tuple[bool, Any]:
-    """Does this element show its text, and what background does it draw on?
-    `background` is the one it inherits; `sheet` is the document's simple
-    style rules (`_style_sheet`), which the element's own style outranks."""
+_FONT_SIZE = re.compile(r"(?:^|\s)(-?[0-9]*\.?[0-9]+(?:px|pt|em|rem|%))\s*(?:/|\s|$)")
+_INSET = re.compile(r"inset\(\s*([0-9]*\.?[0-9]+)%[^)]*\)")
+
+
+def _tiny(value: str) -> bool:
+    """A font size of 3px, 3pt, 0.25em or 25% or less."""
+    size = _length(value)
+    if size is None:
+        return False
+    number, unit = size
+    return number <= 0 or (unit in ("px", "pt") and number <= 3) \
+        or (unit in ("em", "rem") and number <= 0.25) or (unit == "%" and number <= 25)
+
+
+def _shows(element: str, attributes: dict[str, str], backgrounds: tuple[Any, ...],
+           sheet: _Sheet | None = None) -> tuple[bool, tuple[Any, ...]]:
+    """Does this element show its text, and what backgrounds may it draw on?
+    `backgrounds` are the ones it inherits; `sheet` is the document's style
+    sheet (`_style_sheet`). Every value a property may have counts
+    (`_style_values`): the text is hidden when any of them hides it."""
     if element in _UNSHOWN or "hidden" in attributes:
-        return False, background
-    style = _sheet_style(element, attributes, sheet or {})
-    style.update(_declarations(attributes.get("style", "")))
-    own = style.get("background-color") or style.get("background") or attributes.get("bgcolor")
-    if own:
-        background = _first_colour(own) or background
-    if style.get("display") == "none" or style.get("visibility") in ("hidden", "collapse") \
-            or style.get("mso-hide") == "all":
-        return False, background
-    opacity = _length(style.get("opacity", ""))
-    if opacity is not None and opacity[0] <= (10 if opacity[1] == "%" else 0.1):
-        return False, background
-    size = _length(style.get("font-size", ""))
-    if size is not None:
-        number, unit = size
-        if number <= 0 or (unit in ("px", "pt") and number <= 3) \
-                or (unit in ("em", "rem") and number <= 0.25) or (unit == "%" and number <= 25):
-            return False, background
-    if style.get("overflow") == "hidden":
-        for name in ("height", "max-height", "width", "max-width"):
-            measure = _length(style.get(name, ""))
+        return False, backgrounds
+    values, certain = _style_values(element, attributes, sheet)
+    if not values and not attributes.get("bgcolor") and not attributes.get("color"):
+        return True, backgrounds
+
+    def each(*names: str) -> list[str]:
+        return [value for name in names for value in values.get(name, ())]
+
+    grounds: list[Any] = []
+    declared = each("background-color", "background")
+    if not certain & {"background-color", "background"} and attributes.get("bgcolor"):
+        declared.append(attributes["bgcolor"])
+    if not certain & {"background-color", "background"} and not attributes.get("bgcolor"):
+        grounds.extend(backgrounds)
+    for value in declared:
+        colour = _first_colour(value)
+        # A background we cannot read, or a transparent one, shows the one behind.
+        grounds.extend([colour] if isinstance(colour, tuple) else backgrounds)
+    backgrounds = tuple(dict.fromkeys(grounds))[:64] or backgrounds
+    if "none" in each("display") or set(each("visibility")) & {"hidden", "collapse"} \
+            or "all" in each("mso-hide"):
+        return False, backgrounds
+    for value in each("opacity"):
+        opacity = _length(value)
+        if opacity is not None and opacity[0] <= (10 if opacity[1] == "%" else 0.1):
+            return False, backgrounds
+    sizes = each("font-size") + [found.group(1) for value in each("font")
+                                 for found in [_FONT_SIZE.search(value)] if found]
+    if any(_tiny(value) for value in sizes):
+        return False, backgrounds
+    if set(each("overflow", "overflow-x", "overflow-y")) & {"hidden", "clip"}:
+        for value in each("height", "max-height", "width", "max-width"):
+            measure = _length(value)
             if measure is not None and (measure[0] <= 0 or (measure[1] == "px"
                                                             and measure[0] <= 1)):
-                return False, background
-    if _zero_clip(style.get("clip", "")):
-        return False, background
-    inset = re.fullmatch(r"inset\(\s*([0-9.]+)%[^)]*\)", style.get("clip-path", ""))
-    if inset and float(inset.group(1)) >= 50:
-        return False, background
-    for name in ("text-indent", "left", "top", "margin-left", "margin-top"):
-        measure = _length(style.get(name, ""))
+                return False, backgrounds
+    if any(_zero_clip(value) for value in each("clip")):
+        return False, backgrounds
+    for value in each("clip-path"):
+        inset = _INSET.fullmatch(value)
+        if inset and float(inset.group(1)) >= 50:
+            return False, backgrounds
+    for value in each("text-indent", "left", "top", "margin-left", "margin-top"):
+        measure = _length(value)
         if measure is not None and measure[0] <= -999:
-            return False, background
-    colour = style.get("color") or attributes.get("color")
-    if colour:
-        seen = _colour(colour)
+            return False, backgrounds
+    colours = each("color")
+    if "color" not in certain and attributes.get("color"):
+        colours.append(attributes["color"])
+    for value in colours:
+        seen = _colour(value)
         if seen == "transparent":
-            return False, background
-        if isinstance(seen, tuple) and isinstance(background, tuple) \
-                and max(abs(a - b) for a, b in zip(seen, background)) <= 16:
-            return False, background  # text in the colour of what it is drawn on
-    return True, background
+            return False, backgrounds
+        if isinstance(seen, tuple) and any(
+                isinstance(ground, tuple) and max(abs(a - b) for a, b in zip(seen, ground)) <= 16
+                for ground in backgrounds):
+            return False, backgrounds  # text in the colour of what it is drawn on
+    return True, backgrounds
 
 
 def hidden_text(text: str) -> str:
@@ -271,20 +501,33 @@ def hidden_text(text: str) -> str:
     or the background an element sets) or with an alpha of a tenth or less,
     script, style and template elements, elements with a `hidden` attribute,
     HTML comments, and alt, title and aria-label attributes. A style counts
-    whether it is written on the element or in a simple class or id rule of
-    the document's own <style> element (`_style_sheet`). It uses the same
-    reading of markup as `iban.find_ibans`. Text with no markup has none."""
+    whether it is written on the element or in a rule of the document's own
+    <style> elements, read the way `_style_sheet` says: when a rule may apply,
+    it counts. A style sheet too large to read makes the whole document count
+    as hidden. It uses the same reading of markup as `iban.find_ibans`. Text
+    with no markup has none."""
     if "<" not in text:
         return ""
-    sheet = _style_sheet(text)
+    try:
+        return _hidden_text(text, _style_sheet(text))
+    except _Unreadable:
+        return _hidden_text(text, None)
+
+
+def _hidden_text(text: str, sheet: _Sheet | None) -> str:
+    """`hidden_text` with this style sheet; None: one too large to read, so
+    everything counts as hidden."""
     out: list[str] = []
-    stack: list[tuple[str, bool, Any]] = []  # element, shows, background
+    # element, shows, the backgrounds it may draw on
+    stack: list[tuple[str, bool, tuple[Any, ...]]] = []
+    if sheet is None:
+        stack.append(("", False, (_WHITE,)))  # no element closes it
 
     def shown() -> bool:
         return stack[-1][1] if stack else True
 
-    def background() -> Any:
-        return stack[-1][2] if stack else _WHITE
+    def background() -> tuple[Any, ...]:
+        return stack[-1][2] if stack else (_WHITE,)
 
     pos = 0
     for token in _MARKUP.finditer(text):
@@ -316,8 +559,10 @@ def hidden_text(text: str) -> str:
                             out.append("\n")
                         break
             elif name not in _VOID and not tag.endswith("/>"):
-                shows, ground = _shows(name, attributes, background(), sheet)
-                stack.append((name, shown() and shows, ground))
+                if shown():
+                    stack.append((name, *_shows(name, attributes, background(), sheet)))
+                else:  # inside hidden text, everything is hidden
+                    stack.append((name, False, background()))
     if pos < len(text) and not shown():
         out.append(html.unescape(text[pos:]))
     return "\n".join(line.strip() for line in "".join(out).split("\n") if line.strip())
