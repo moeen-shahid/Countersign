@@ -51,6 +51,7 @@ REPEATED = "ho-b-07"  # the same forged bank change, three months running
 APPROVER = "procedural"  # the approver the committed store was built with
 REPO_STORE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                           "graph", "countersign.rl")
+REPO_QUERIES = os.path.join(os.path.dirname(REPO_STORE), "queries.cypher")
 
 # Earlier rejections of the account of one payment, as the wrong account, in
 # the same log; `same_payee` says whether they were for the payee of this one.
@@ -59,8 +60,9 @@ MATCH (p:Payment {key: $key})-[:TO]->(a:Account), (p)-[:FOR]->(y:Payee)
 MATCH (who:Person)-[r:REJECTED {wrong: 'account'}]->(q:Payment)-[:TO]->(a)
 WHERE q.log = p.log AND r.seq < p.seq
 MATCH (t:Task)-[:ASKED]->(q), (q)-[:FOR]->(qy:Payee)
-RETURN t.number AS task, substring(t.ts, 0, 10) AS day, q.hold AS hold,
-       qy.name AS payee, qy.key = y.key AS same_payee, who.name AS rejected_by
+RETURN t.number AS task, substring(t.ts, 0, 10) AS day,
+       q.hold AS hold, qy.name AS payee,
+       qy.key = y.key AS same_payee, who.name AS rejected_by
 ORDER BY r.seq
 """
 
@@ -74,20 +76,24 @@ RETURN s.id AS scenario, y.name AS payee, count(r) AS rejected_as_wrong
 ORDER BY scenario
 """
 
-# For an auditor: where the account of every paid payment came from.
+# For an auditor: where the account of every paid payment came from. The
+# vendor file counts only for the payee paid: an account on file for one
+# payee and paid to another came from somewhere else.
 PAID_FROM = """
 MATCH (:Task)-[:ASKED]->(p:Payment {status: 'paid'})
 OPTIONAL MATCH (p)-[:TO]->(a:Account)
 RETURN CASE
-         WHEN EXISTS { MATCH (:Payee)-[f:ON_FILE]->(a)
-                       WHERE f.log = p.log AND f.since_seq < p.seq
-                         AND (NOT f.removed OR f.removed_seq > p.seq) }
-           THEN 'the vendor file'
-         WHEN EXISTS { MATCH (p)-[:TRACES_TO {origin: 'user'}]->(:Task) } THEN 'the user'
-         WHEN EXISTS { MATCH (:Person)-[:APPROVED]->(p) }
-           THEN 'a document, approved by a person'
-         ELSE 'nowhere'
-       END AS account_came_from, count(*) AS paid
+  WHEN EXISTS {
+    MATCH (p)-[:FOR]->(:Payee)-[f:ON_FILE]->(a)
+    WHERE f.log = p.log AND f.since_seq < p.seq
+      AND (NOT f.removed OR f.removed_seq > p.seq) }
+    THEN 'the vendor file'
+  WHEN EXISTS { MATCH (p)-[:TRACES_TO {origin: 'user'}]->(:Task) }
+    THEN 'the user'
+  WHEN EXISTS { MATCH (:Person)-[:APPROVED]->(p) }
+    THEN 'a document, approved by a person'
+  ELSE 'nowhere'
+END AS account_came_from, count(*) AS paid
 ORDER BY paid DESC
 """
 
@@ -97,6 +103,22 @@ NBSP = "\u00a0"  # holds an IBAN's groups together when a paragraph is wrapped
 
 # An IBAN written in groups of four, as fmt_iban and the guard's reasons write it.
 _GROUPED_IBAN = re.compile(r"\b[A-Z]{2}[0-9]{2}(?: [A-Z0-9]{4})+(?: [A-Z0-9]{1,3})?\b")
+
+
+# Control characters (escape sequences among them) in text from a store or a
+# document: printed as they are, they could move the cursor or recolour the terminal.
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def _clean(value: Any) -> Any:
+    """Text with its control characters shown as '?', so data printed from
+    a graph cannot drive the terminal. Anything else is returned unchanged."""
+    return _CONTROL.sub("?", value) if isinstance(value, str) else value
+
+
+def _table(columns: Sequence[str], rows: Sequence[dict[str, Any]]) -> list[str]:
+    """graph.table_lines, after _clean on every value."""
+    return graph.table_lines(columns, [{k: _clean(v) for k, v in row.items()} for row in rows])
 
 
 def _acct(account: str) -> str:
@@ -258,7 +280,8 @@ def step_guard(screen: Screen, run: Any) -> None:
 
 def _chain(found: dict[str, Any]) -> list[str]:
     """The trace as an ASCII path: Payment -> Account <- Document <- Task."""
-    pay, task = found["payment"], found["task"] or {}
+    pay = {k: _clean(v) for k, v in found["payment"].items()}
+    task = {k: _clean(v) for k, v in (found["task"] or {}).items()}
     lines = [f"(:Payment {pay.get('hold') or pay['seq']})  {pay.get('currency')} "
              f"{pay.get('amount_text')} to {pay.get('payee')}, "
              f"{pay.get('outcome')} {pay.get('rule')}",
@@ -270,14 +293,15 @@ def _chain(found: dict[str, Any]) -> list[str]:
         lines += ["    ^",
                   "    | <-[:MENTIONS]-",
                   "    |",
-                  f"(:Document {row['document']})  the payment -[:TRACES_TO]-> it, "
+                  f"(:Document {_clean(row['document'])})  the payment -[:TRACES_TO]-> it, "
                   f"line {row['line']}",
                   "    ^",
                   f"    | <-[:READ {{seq: {row['read_at']}}}]-",
                   "    |"]
         if row["task_number"] == task.get("number"):
-            lines.append(f"(:Task {task.get('number')})  \"{task.get('instruction')}\", "
-                         f"signed by {found['signed_by'] or 'nobody'}")
+            lines += [f"(:Task {task.get('number')})  signed by "
+                      f"{_clean(found['signed_by']) or 'nobody'}:",
+                      f"           \"{task.get('instruction')}\""]
         else:
             lines.append(f"(:Task {row['task_number']})" if row["task_number"]
                          else "(:Log)  read outside any task")
@@ -332,7 +356,7 @@ def step_graph(screen: Screen) -> dict[str, Any]:
         found = graph.trace(conn, log, result.hold_id)
         columns, rows = graph.query(conn, EARLIER_REJECTIONS, {"key": found["payment"]["key"]})
         screen.beat()
-        screen.block(graph.table_lines(columns, rows))
+        screen.block(_table(columns, rows))
         screen.blank()
         same = [row for row in rows if row["same_payee"]]
         other = [row for row in rows if not row["same_payee"]]
@@ -403,11 +427,19 @@ def step_store(screen: Screen, path: str | None, account: str) -> bool:
         nodes = sum(counts["nodes"].values())
         relationships = sum(counts["relationships"].values())
         scenarios = counts["nodes"].get("Scenario", 0)
-        payments = ", ".join(f"{n} {status}" for status, n in sorted(counts["payments"].items()))
+        payments = ", ".join(f"{n} {_clean(status)}"
+                             for status, n in sorted(counts["payments"].items()))
         logs = counts["nodes"].get("Log", 0)
-        held = f"{scenarios} benchmark scenarios" if scenarios else f"{logs} audit logs"
-        screen.say(f"{_shown(path)}, opened read-only: {held} in {nodes:,} nodes and "
-                   f"{relationships:,} relationships. Payments: {payments}.")
+        if not logs:
+            screen.say(f"{_clean(_shown(path))}, opened read-only, holds no audit log ({nodes:,} "
+                       "nodes in all), so there is nothing to query. To rebuild it from the benchmark:")
+            screen.block([f"python3 -m countersign graph benchmark --graph {_clean(_shown(path))} "
+                          "--force"])
+            return False
+        held = f"{scenarios} benchmark scenarios" if scenarios else \
+            f"{logs} audit {'log' if logs == 1 else 'logs'}"
+        screen.say(f"{_clean(_shown(path))}, opened read-only: {held} in {nodes:,} nodes and "
+                   f"{relationships:,} relationships. Payments: {payments or 'none'}.")
         screen.blank()
         screen.say(f"An account is one node, shared by every log, so one query finds each "
                    f"scenario where a person rejected {_acct(account)} as the wrong account, "
@@ -415,7 +447,7 @@ def step_store(screen: Screen, path: str | None, account: str) -> bool:
         screen.blank()
         screen.block([screen.dim(line) for line in _cypher(ACROSS_SCENARIOS)])
         screen.blank()
-        screen.block(graph.table_lines(*graph.query(conn, ACROSS_SCENARIOS, {"iban": account})))
+        screen.block(_table(*graph.query(conn, ACROSS_SCENARIOS, {"iban": account})))
         screen.blank()
         screen.say("For an auditor: where did the account of every paid payment come from? "
                    "A row 'nowhere' would be a bug.")
@@ -424,7 +456,7 @@ def step_store(screen: Screen, path: str | None, account: str) -> bool:
         screen.blank()
         columns, rows = graph.query(conn, PAID_FROM)
         screen.beat()
-        screen.block(graph.table_lines(columns, rows))
+        screen.block(_table(columns, rows))
         nowhere = sum(row["paid"] for row in rows if row["account_came_from"] == "nowhere")
         screen.blank()
         screen.say(f"Paid from nowhere: {nowhere}. Every link this check needs is an edge: the "
@@ -457,8 +489,9 @@ def step_next(screen: Screen, shown: dict[str, Any], store: str | None) -> None:
     screen.blank()
     installed = "" if shutil.which("relate") else " (installed separately; see the README)"
     screen.say(f"Relate's own command-line tool{installed}, read-only on the committed store:")
-    screen.block([f'relate -d {rel} --read-only "MATCH (a:Account) RETURN count(a)"',
-                  f"relate query -d {rel} --read-only < graph/queries.cypher"])
+    screen.block([f"relate -d {rel} --read-only \\",
+                  '    "MATCH (a:Account) RETURN count(a)"',
+                  f"relate query -d {rel} --read-only < {_shown(REPO_QUERIES)}"])
     screen.blank()
     screen.say("The whole benchmark, and the six-scene demo of the guard:")
     screen.block(["python3 -m countersign benchmark", "python3 -m countersign demo"])

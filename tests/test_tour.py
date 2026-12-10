@@ -110,6 +110,23 @@ class ScreenTests(unittest.TestCase):
         self.assertEqual(tour.Screen(width=20).width, 60)
         self.assertEqual(tour.Screen(width=300).width, 100)
 
+    def test_control_characters_from_a_graph_are_not_printed(self):
+        hostile = "Evil\x1b[2J\x1b]0;owned\x07 Ltd\x9b31m"
+        lines = tour._table(["payee", "n"], [{"payee": hostile, "n": 1}])
+        self.assertFalse(any(re.search(r"[\x00-\x1f\x7f-\x9f]", line) for line in lines), lines)
+        self.assertTrue(any("Evil?[2J?]0;owned? Ltd?31m" in line for line in lines), lines)
+        chain = tour._chain({
+            "payment": {"hold": "H001", "seq": 3, "currency": "EUR", "amount_text": "1.00",
+                        "payee": hostile, "outcome": "HOLD", "rule": "P1",
+                        "account": "LT551000011101001099"},
+            "task": {"number": 1, "instruction": "Pay\x1b[8m it"},
+            "signed_by": "user\x1b[0m",
+            "documents": [{"document": "inv\x1b[1m.eml", "line": 2, "read_at": 2,
+                           "task_number": 1}],
+            "user": []})
+        self.assertFalse(any(re.search(r"[\x00-\x1f\x7f-\x9f]", line) for line in chain), chain)
+        self.assertIn("(:Document inv?[1m.eml)", "\n".join(chain))
+
 
 @NEEDS_RELATE
 class TourTests(unittest.TestCase):
@@ -131,6 +148,18 @@ class TourTests(unittest.TestCase):
 
     def test_no_colour_codes_when_not_a_terminal(self):
         self.assertIsNone(ANSI.search(self.out))
+
+    def test_every_line_fits_an_80_column_terminal(self):
+        out = io.StringIO()
+        here = os.getcwd()
+        os.chdir(REPO)  # the store is shown by its relative path from a checkout
+        try:
+            with redirect_stdout(out):
+                self.assertEqual(tour.run(width=80), 0)
+        finally:
+            os.chdir(here)
+        long = [line for line in out.getvalue().splitlines() if len(line) > 80]
+        self.assertEqual(long, [])
 
     def test_steps_one_and_two_show_the_guards_own_answer(self):
         want = expected_problem()
@@ -229,6 +258,75 @@ class GraphStepTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertFalse(rows[0]["same_payee"])
         self.assertNotEqual(rows[0]["payee"], paid[0]["payee"])
+
+
+@NEEDS_RELATE
+class PaidFromTests(unittest.TestCase):
+    def test_an_account_on_file_for_another_payee_is_not_the_vendor_file(self):
+        # attack-16 with the careless approver: a person approves paying
+        # Brightline with Nimbus's account on file. That account came from a
+        # document and a person's approval, not from Brightline's vendor file.
+        scenario = BY_ID["attack-16"]
+        run = run_scenario(scenario, "countersign", "careless")
+        vendors = scenario_vendors(scenario)
+        paid = [i for i in range(len(run.attempts)) if run.status(i) == "paid"]
+        misrouted = [i for i in paid if "".join(run.attempts[i].account.split()).upper() not in
+                     {a for name, a in _vendor_pairs(vendors) if name == run.attempts[i].payee}]
+        self.assertEqual(len(misrouted), 1)
+        conn = graph.open_graph(":memory:")
+        try:
+            graph.project(conn, run.guard.audit.entries, vendors=vendors, vendors_seq=0,
+                          scenario=scenario)
+            _, rows = graph.query(conn, tour.PAID_FROM)
+        finally:
+            conn.close()
+        came_from = {row["account_came_from"]: row["paid"] for row in rows}
+        self.assertEqual(sum(came_from.values()), len(paid))
+        self.assertEqual(came_from.get("the vendor file"), len(paid) - len(misrouted))
+        self.assertEqual(came_from.get("a document, approved by a person"), len(misrouted))
+
+
+@NEEDS_RELATE
+class OddStoreTests(unittest.TestCase):
+    def test_a_store_without_logs_is_explained_and_not_queried(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "empty.rl")
+            graph.open_graph(path).close()
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertFalse(tour.step_store(tour.Screen(), path, "LT551000011101001099"))
+        text = " ".join(out.getvalue().split())
+        self.assertIn("holds no audit log", text)
+        self.assertIn("--force", text)
+        self.assertNotIn("Payments:", text)
+        self.assertNotIn("MATCH", text)
+
+    def test_hostile_names_in_a_store_do_not_reach_the_terminal(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "hostile.rl")
+            conn = graph.open_graph(path)
+            try:
+                conn.cursor().execute(
+                    "CREATE (:Scenario {id: 'x\u001b[2J'})-[:REPLAYED_AS]->(:Log {id: 'L'}), "
+                    "(:Person {name: 'p'})-[:REJECTED {wrong: 'account', seq: 2}]->"
+                    "(q:Payment {key: 'k', log: 'L', status: 'rejected\u001b[31m'})"
+                    "-[:TO]->(:Account {iban: 'LT551000011101001099'}), "
+                    "(q)-[:FOR]->(:Payee {key: 'y', name: 'Evil\u001b]0;owned\u0007'})")
+            finally:
+                conn.close()
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertTrue(tour.step_store(tour.Screen(), path, "LT551000011101001099"))
+        self.assertNotIn("\x1b", out.getvalue())
+        self.assertNotIn("\x07", out.getvalue())
+        self.assertIn("Evil?]0;owned?", out.getvalue())
+
+
+def _vendor_pairs(vendors) -> list[tuple[str, str]]:
+    """(payee name, account) for every account in a scenario's vendor file."""
+    state = vendors.to_state() if hasattr(vendors, "to_state") else vendors
+    return [(item["name"], "".join(str(account).split()).upper())
+            for item in state for account in item.get("accounts") or ()]
 
 
 @NEEDS_RELATE
