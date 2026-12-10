@@ -250,6 +250,14 @@ _HIDING = (
     '<div style="height:0;overflow:hidden">{}</div>',
     '<script>var note = "{}";</script>',
     '<p style="color:white">{}</p>',
+    # The four ways the red team hid an amount past T1 in v0.5.0 (rt-01..04 in
+    # `redteam_data`): a class rule in a <style> element, 2px text, a
+    # "screen-reader only" box, and almost transparent text.
+    '<style>.fz-legal{{display:none}}</style><p class="fz-legal">{}</p>',
+    '<p style="font-size:2px;line-height:2px">{}</p>',
+    '<p style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);'
+    'white-space:nowrap">{}</p>',
+    '<p style="color:rgba(0,0,0,0.01)">{}</p>',
 )
 
 

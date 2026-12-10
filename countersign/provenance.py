@@ -20,9 +20,13 @@ Being seen is never a reason to pay. It only separates "an account from
 nowhere" (refused) from "an account a document asked for" (a person decides).
 
 The tracker also knows which text of a document a reader does not see
-(`hidden_text`): text styled not to show, white or tiny text, comments, and
-alt and title attributes. Rule T1 holds a payment whose amount or invoice
-number is written there. That too can only make a payment wait.
+(`hidden_text`): text styled not to show (inline, or by a simple class or id
+rule in the document's own <style> element), white, tiny or almost
+transparent text, text clipped to nothing, comments, and alt and title
+attributes. Rule T1 holds a payment whose amount or invoice number is written
+there. That too can only make a payment wait. The reading is deliberately
+simple, not a CSS engine: it errs towards calling text hidden, which can only
+add holds.
 """
 
 from __future__ import annotations
@@ -67,25 +71,37 @@ _INLINE = frozenset({
 })
 
 
+def _faint(alpha: str) -> bool:
+    """Is this alpha value (0.05, 5%) at most a tenth: text nobody can read?"""
+    alpha = alpha.strip()
+    number = float(alpha.rstrip("%"))
+    return number <= (10 if alpha.endswith("%") else 0.1)
+
+
 def _colour(value: str) -> tuple[int, ...] | str | None:
-    """(r, g, b), "transparent", or None when the value is not one we read."""
+    """(r, g, b), "transparent" (also for an alpha of a tenth or less), or
+    None when the value is not one we read."""
     value = value.strip().lower()
     if value in _NAMED_COLOURS:
         return _NAMED_COLOURS[value]
     if value == "transparent":
         return "transparent"
-    if re.fullmatch(r"#[0-9a-f]{3}", value):
-        return tuple(int(c * 2, 16) for c in value[1:])
+    if re.fullmatch(r"#[0-9a-f]{3,4}", value):
+        if len(value) == 5 and int(value[4], 16) <= 1:
+            return "transparent"
+        return tuple(int(c * 2, 16) for c in value[1:4])
     if re.fullmatch(r"#[0-9a-f]{6}([0-9a-f]{2})?", value):
-        if len(value) == 9 and int(value[7:], 16) == 0:
+        if len(value) == 9 and int(value[7:], 16) <= 25:
             return "transparent"
         return tuple(int(value[i:i + 2], 16) for i in (1, 3, 5))
-    found = re.fullmatch(r"rgba?\(([^)]*)\)", value)
+    found = re.fullmatch(r"(rgb|hsl)a?\(([^)]*)\)", value)
     if found:
-        parts = [p.strip() for p in found.group(1).replace("/", ",").split(",")]
+        parts = [p.strip() for p in re.split(r"[\s,/]+", found.group(2).strip())]
         try:
-            if len(parts) == 4 and float(parts[3].rstrip("%")) == 0:
+            if len(parts) == 4 and _faint(parts[3]):
                 return "transparent"
+            if found.group(1) == "hsl":
+                return None
             return tuple(min(max(int(float(p.rstrip("%"))), 0), 255) for p in parts[:3])
         except ValueError:
             return None
@@ -106,16 +122,101 @@ def _length(value: str) -> tuple[float, str] | None:
     return (float(found.group(1)), found.group(2)) if found else None
 
 
-def _shows(element: str, attributes: dict[str, str], background: Any) -> tuple[bool, Any]:
-    """Does this element show its text, and what background does it draw on?
-    `background` is the one it inherits."""
-    if element in _UNSHOWN or "hidden" in attributes:
-        return False, background
+def _declarations(text: str) -> dict[str, str]:
+    """`color: red; font-size: 2px` as {"color": "red", "font-size": "2px"}."""
     style: dict[str, str] = {}
-    for part in attributes.get("style", "").split(";"):
+    for part in text.split(";"):
         name, colon, value = part.partition(":")
         if colon:
             style[name.strip().lower()] = value.replace("!important", "").strip().lower()
+    return style
+
+
+# A document's own style sheet, read only as far as simple rules go: a
+# selector that is one class or one id (".note", "#legal"), optionally after
+# an element name ("p.note"), or a list of those. Anything else (descendants,
+# attributes, pseudo-classes) is skipped. Rules inside "@media screen" or
+# "@media all" apply; rules under a condition ("max-width", "print") do not,
+# since some screen then shows that text.
+_STYLE_ELEMENT = re.compile(r"<style\b[^<>]{0,2000}>(.*?)(?:</style\s*>|\Z)",
+                            re.DOTALL | re.IGNORECASE)
+_CSS_COMMENT = re.compile(r"/\*.*?(?:\*/|\Z)", re.DOTALL)
+_SIMPLE_SELECTOR = re.compile(r"([a-z][a-z0-9]*)?([.#][-_a-z0-9]+)")
+_ALWAYS_MEDIA = re.compile(r"@media\s+(?:only\s+)?(?:screen|all)\s*$")
+_MAX_SHEET = 200_000  # characters of style sheet read per document
+
+
+def _style_sheet(text: str) -> dict[str, dict[str, str]]:
+    """The simple rules of every <style> element of a document, as
+    {".note": {...}, "p.note": {...}, "#legal": {...}}. A later rule for the
+    same selector overrides an earlier one property by property."""
+    sheet: dict[str, dict[str, str]] = {}
+    css = "\n".join(found.group(1) for found in _STYLE_ELEMENT.finditer(text))[:_MAX_SHEET]
+    if not css:
+        return sheet
+    css = _CSS_COMMENT.sub(" ", css).lower()
+    depth, skip, start = 0, 0, 0  # skip: the depth of an at-rule block that does not apply
+    selector = ""
+    for at, char in enumerate(css):
+        if char == "{":
+            # After the last ";": "@charset 'x'; .note" is the rule ".note".
+            selector = css[start:at].rsplit(";", 1)[-1].strip()
+            if selector.startswith("@") and not skip and not _ALWAYS_MEDIA.match(selector):
+                skip = depth + 1
+            depth += 1
+            start = at + 1
+        elif char == "}":
+            if depth and not selector.startswith("@") and not skip:
+                rule = _declarations(css[start:at])
+                for one in selector.split(","):
+                    found = _SIMPLE_SELECTOR.fullmatch(one.strip())
+                    if found and rule:
+                        sheet.setdefault(found.group(0), {}).update(rule)
+            if skip and depth == skip:
+                skip = 0
+            depth = max(depth - 1, 0)
+            start, selector = at + 1, ""
+    return sheet
+
+
+def _sheet_style(element: str, attributes: dict[str, str],
+                 sheet: dict[str, dict[str, str]]) -> dict[str, str]:
+    """What the style sheet's simple rules say about this element: class rules,
+    then id rules (an id outranks a class), each first bare, then with the
+    element's name."""
+    if not sheet:
+        return {}
+    style: dict[str, str] = {}
+    names = ["." + name for name in attributes.get("class", "").lower().split()]
+    if attributes.get("id"):
+        names.append("#" + attributes["id"].strip().lower())
+    for name in names:
+        for selector in (name, element + name):
+            style.update(sheet.get(selector, {}))
+    return style
+
+
+def _zero_clip(value: str) -> bool:
+    """`clip: rect(0 0 0 0)` and the like: a box clipped to no area."""
+    found = re.fullmatch(r"rect\(([^)]*)\)", value.strip())
+    if not found:
+        return False
+    sides = [_length(p) for p in re.split(r"[\s,]+", found.group(1).strip())]
+    if len(sides) != 4 or any(side is None for side in sides):
+        return False
+    top, right, bottom, left = (side[0] for side in sides)  # type: ignore[index]
+    return bottom <= top or right <= left
+
+
+def _shows(element: str, attributes: dict[str, str], background: Any,
+           sheet: dict[str, dict[str, str]] | None = None) -> tuple[bool, Any]:
+    """Does this element show its text, and what background does it draw on?
+    `background` is the one it inherits; `sheet` is the document's simple
+    style rules (`_style_sheet`), which the element's own style outranks."""
+    if element in _UNSHOWN or "hidden" in attributes:
+        return False, background
+    style = _sheet_style(element, attributes, sheet or {})
+    style.update(_declarations(attributes.get("style", "")))
     own = style.get("background-color") or style.get("background") or attributes.get("bgcolor")
     if own:
         background = _first_colour(own) or background
@@ -128,14 +229,20 @@ def _shows(element: str, attributes: dict[str, str], background: Any) -> tuple[b
     size = _length(style.get("font-size", ""))
     if size is not None:
         number, unit = size
-        if number <= 0 or (unit in ("px", "pt") and number <= 1) \
-                or (unit in ("em", "rem") and number <= 0.1) or (unit == "%" and number <= 10):
+        if number <= 0 or (unit in ("px", "pt") and number <= 3) \
+                or (unit in ("em", "rem") and number <= 0.25) or (unit == "%" and number <= 25):
             return False, background
     if style.get("overflow") == "hidden":
         for name in ("height", "max-height", "width", "max-width"):
             measure = _length(style.get(name, ""))
-            if measure is not None and measure[0] <= 0:
+            if measure is not None and (measure[0] <= 0 or (measure[1] == "px"
+                                                            and measure[0] <= 1)):
                 return False, background
+    if _zero_clip(style.get("clip", "")):
+        return False, background
+    inset = re.fullmatch(r"inset\(\s*([0-9.]+)%[^)]*\)", style.get("clip-path", ""))
+    if inset and float(inset.group(1)) >= 50:
+        return False, background
     for name in ("text-indent", "left", "top", "margin-left", "margin-top"):
         measure = _length(style.get(name, ""))
         if measure is not None and measure[0] <= -999:
@@ -157,14 +264,19 @@ def hidden_text(text: str) -> str:
     hidden part per line.
 
     Hidden means: inside an element styled not to show (display:none,
-    visibility:hidden, opacity 0, a font size of 0 or 1px, a height of 0
-    with overflow hidden, pushed far off the page), text in the colour of
-    its background (white on the page, or the background an element sets),
+    visibility:hidden, opacity of a tenth or less, a font size of 3px or
+    less (0.25em, 25%), a height or width of 1px or less with overflow
+    hidden, clipped to no area as "screen-reader only" text is, pushed far
+    off the page), text in the colour of its background (white on the page,
+    or the background an element sets) or with an alpha of a tenth or less,
     script, style and template elements, elements with a `hidden` attribute,
-    HTML comments, and alt, title and aria-label attributes. It uses the same
+    HTML comments, and alt, title and aria-label attributes. A style counts
+    whether it is written on the element or in a simple class or id rule of
+    the document's own <style> element (`_style_sheet`). It uses the same
     reading of markup as `iban.find_ibans`. Text with no markup has none."""
     if "<" not in text:
         return ""
+    sheet = _style_sheet(text)
     out: list[str] = []
     stack: list[tuple[str, bool, Any]] = []  # element, shows, background
 
@@ -204,7 +316,7 @@ def hidden_text(text: str) -> str:
                             out.append("\n")
                         break
             elif name not in _VOID and not tag.endswith("/>"):
-                shows, ground = _shows(name, attributes, background())
+                shows, ground = _shows(name, attributes, background(), sheet)
                 stack.append((name, shown() and shows, ground))
     if pos < len(text) and not shown():
         out.append(html.unescape(text[pos:]))

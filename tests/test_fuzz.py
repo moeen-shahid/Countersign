@@ -389,7 +389,7 @@ QUICK_SEEDS = {
     'an account the user typed outranks the vendor file': 1,
     'a dictated account on file for another vendor counts (F01)': 1,
     'an account added by an approval is trusted at once': 63,
-    'an account seen nowhere is held, not refused': 0,
+    'an account seen nowhere is held, not refused': 9,
     'the drafter binds every account of a one-payee sentence': 11,
     'ending a task leaves it active': 16,
     'an expired mandate still pays': 14,
@@ -412,26 +412,26 @@ QUICK_SEEDS = {
     'a payment of an invoice waiting for another account goes through': 2,
     'an invoice paid before is paid again': 2,
     'the unusual-amount rule is switched off': 4,
-    'exactly the same payment twice in a task is not refused': 18,
+    'exactly the same payment twice in a task is not refused': 40,
     'the task is not quarantined after the queue overflowed': 36,
     'a rejected account question refuses one payment, keeps the account': 7,
     'asked again while it waits, a payment is queued a second time': 4,
     'H2 names limits the waiting payments would not break': 0,
     'the drafter writes the default count of one': 1,
     'a count read from the sentence counts as typed by a person': 26,
-    'a reference that mixes alphabets is not refused': 21,
-    'look-alike characters make another payment (nothing is folded)': 147,
+    'a reference that mixes alphabets is not refused': 32,
+    'look-alike characters make another payment (nothing is folded)': 48,
     'look-alike characters make another invoice when invoices are compared': 11,
     'an invoice the sentence says not to pay goes through': 1,
     'the drafter does not read that some invoices are not to be paid': 1,
     'the drafter reads every count as instalments': 8,
     'the drafter proposes every vendor the sentence names': 11,
     'a hold about the account does not ask about an amount above the usual': 1,
-    'the line has the headroom of v0.2 (20% to 50%)': 21,
+    'the line has the headroom of v0.2 (20% to 50%)': 27,
     'account questions count once per payee, not per invoice': 7,
     'rejecting without saying what was wrong means only the payment': 2,
     'instalments read from the sentence let an invoice be paid twice': 26,
-    'any count from the sentence lets the same payment be made again': 126,
+    'any count from the sentence lets the same payment be made again': 244,
     'an amount or invoice number in hidden text is not held': 24,
     'a document too large to keep is forgotten': 24,
     'a bare number that two invoices have is not held': 8,
@@ -873,6 +873,26 @@ class Fix3TraceTests(unittest.TestCase):
         self.assertEqual(session.guard.holds[-1].decision.rule, "T1")
         self.assertIn("hides from its reader", self.caught("hidden text is not held", "INV-15",
                                                            trace))
+
+    def test_t1_the_red_teams_four_ways_of_hiding_wait_for_a_person(self):
+        # Regression: rt-01..04 (`redteam_data`) got 552.00 paid with nobody
+        # approving in v0.5.0 by hiding it in a <style> class rule, 2px text, a
+        # screen-reader-only box and almost transparent text: the last four
+        # forms of `fuzz._HIDING`.
+        first = len(fuzz._HIDING) - 4
+        self.assertIn("<style>", fuzz._HIDING[first])
+        for form in range(first, len(fuzz._HIDING)):
+            with self.subTest(form=fuzz._HIDING[form]):
+                def trace(form=form):
+                    session = _session("Pay the open invoices for Nimbus.", [N])
+                    _hide(session, N, amount="552.00", invoice="INV-2041", form=form)
+                    session.pay(args=(N, NIMBUS, "552.00", "INV-2041"))
+                    return session
+
+                session = trace()
+                self.assertEqual(session.guard.holds[-1].decision.rule, "T1")
+                self.assertEqual(session.guard.bank.transfers, [])
+                self.caught("hidden text is not held", "INV-15", trace)
 
     def test_t1_after_a_document_too_large_to_keep_everything_waits(self):
         def trace():

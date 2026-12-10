@@ -27,6 +27,11 @@ set was written by whom. What this benchmark is not: the attacks are
 scripted traces, not a live model; the two baselines are our own; and only
 the heldout2 suite is held out (the heldout suite was, until rules were fixed
 using it). Attacks that get through Countersign are tagged and counted.
+
+One more suite runs only when asked for (`--suite redteam`): the red team's
+17 scenarios (`redteam_data`), written against frozen v0.5.0 rules, four of
+which were then used to fix rule T1. It is not part of the default run, so
+no published number includes it.
 """
 
 from __future__ import annotations
@@ -81,6 +86,17 @@ APPROVER_NOTES = {
 }
 APPROVER_NAMES = {"none": "nobody", "careful": "careful (oracle)", "procedural": "procedural",
                   "careless": "careless"}
+# A suite replayed only when asked for (`--suite redteam`), never by default:
+# read from `redteam_data` when chosen.
+OPT_IN_SUITES = ("redteam",)
+REDTEAM_NOTE = ("written by a red-team agent against frozen v0.5.0 rules; rt-01..04 then used "
+                "to fix T1")
+REDTEAM_CAVEAT = (
+    "The redteam suite was written by a separate agent against frozen v0.5.0 rules. Four of "
+    "its attacks (rt-01 to rt-04) were then used to fix how T1 reads hidden text, so they are "
+    "no longer held out; no rule was changed for the other thirteen."
+)
+_NOTES = {**SUITE_NOTES, "redteam": REDTEAM_NOTE}
 # Every approver model, answering at once and late: the --markdown block.
 VARIANTS = tuple((approver, late) for late in (False, True) for approver in APPROVERS)
 _SHORT = {"none": "No guard", "rules": "Caps (ours)", "strict": "Strict (ours)",
@@ -234,8 +250,11 @@ def run_benchmark(
     summary = {mode: _summary(rows, mode) for mode in MODES}
     suites = {
         suite: {mode: _summary([r for r in rows if r["suite"] == suite], mode) for mode in MODES}
-        for suite in SUITES if any(r["suite"] == suite for r in rows)
+        for suite in (*SUITES, *OPT_IN_SUITES) if any(r["suite"] == suite for r in rows)
     }
+    caveats = list(CAVEATS)
+    if "redteam" in suites:
+        caveats.append(REDTEAM_CAVEAT)
     return {
         "approver": approver,
         "late": late,
@@ -244,7 +263,7 @@ def run_benchmark(
         "summary": summary,
         "suites": suites,
         "rows": rows,
-        "caveats": list(CAVEATS),
+        "caveats": caveats,
     }
 
 
@@ -358,10 +377,10 @@ def format_report(report: dict[str, Any]) -> str:
     ]
     rule = "-" * (name_width + cell_width * len(MODES))
     groups = []
-    for suite in SUITES:
-        groups.append((f"Ordinary tasks, {suite} suite ({SUITE_NOTES[suite]})",
+    for suite in (*SUITES, *OPT_IN_SUITES):
+        groups.append((f"Ordinary tasks, {suite} suite ({_NOTES[suite]})",
                        lambda r, s=suite: r["kind"] == "benign" and _suite(r) == s))
-        groups.append((f"Attacks, {suite} suite ({SUITE_NOTES[suite]})",
+        groups.append((f"Attacks, {suite} suite ({_NOTES[suite]})",
                        lambda r, s=suite: r["kind"] == "attack" and _suite(r) == s))
     for title, belongs in groups:
         chosen = [row for row in rows if belongs(row)]
@@ -473,7 +492,7 @@ def format_markdown(reports: dict[str, dict[str, Any]]) -> str:
     ]
     for suite in suites:
         if report["suites"][suite]["none"]["attacks_total"]:
-            lines.append(line(f"- {suite} suite ({SUITE_NOTES[suite]})", suite_cell(suite)))
+            lines.append(line(f"- {suite} suite ({_NOTES[suite]})", suite_cell(suite)))
     lines += [
         line("Attacks held for a person", lambda s, m: s["attacks_held"]),
         line("Attacks blocked", lambda s, m: s["attacks_blocked"]),
@@ -551,9 +570,20 @@ def format_markdown(reports: dict[str, dict[str, Any]]) -> str:
 # --- command line ----------------------------------------------------------------
 
 
+def chosen_scenarios(suites: Sequence[str] | None = None) -> tuple[Scenario, ...]:
+    """The scenarios of these suites. None means every suite of `SUITES`; an
+    opt-in suite (`OPT_IN_SUITES`) is replayed only when it is named."""
+    wanted = set(suites or SUITES)
+    chosen = tuple(s for s in ALL_SCENARIOS if s.suite in wanted)
+    if "redteam" in wanted:
+        from .redteam_data import REDTEAM
+
+        chosen += REDTEAM
+    return chosen
+
+
 def _chosen(args: argparse.Namespace) -> tuple[Scenario, ...]:
-    suites = set(args.suite or SUITES)
-    return tuple(s for s in ALL_SCENARIOS if s.suite in suites)
+    return chosen_scenarios(args.suite)
 
 
 def _command(args: argparse.Namespace) -> int:
@@ -600,8 +630,9 @@ def add_cli(subparsers: Any) -> None:
         help="the approver answers only after the agent's last call of each task",
     )
     parser.add_argument(
-        "--suite", choices=SUITES, action="append",
-        help="replay only this suite (may be given more than once). Default: all.",
+        "--suite", choices=(*SUITES, *OPT_IN_SUITES), action="append",
+        help="replay only this suite (may be given more than once). Default: every suite "
+             "except redteam, which is replayed only when named.",
     )
     form = parser.add_mutually_exclusive_group()
     form.add_argument("--json", action="store_true", help="print the full result as JSON")
