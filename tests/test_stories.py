@@ -188,6 +188,31 @@ class StoryTests(TempDir):
         self.assertEqual(os.listdir(self.root), ["keep.txt"])
 
 
+    def test_refuses_a_file_and_names_it_as_one(self):
+        with open(self.root, "w") as fp:
+            fp.write("x")
+        with self.assertRaises(stories.StoryError) as caught:
+            self.write()
+        self.assertIn("is not a directory", str(caught.exception))
+        code, _, err = run_cli("story", "mule-returns", "--dir", self.root, "--yes",
+                               "--no-serve")
+        self.assertEqual(code, 2)
+        self.assertIn("is not a directory", err)
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root can read any directory")
+    def test_refuses_a_directory_it_cannot_read_without_a_traceback(self):
+        os.makedirs(self.root)
+        os.chmod(self.root, 0)
+        self.addCleanup(os.chmod, self.root, 0o700)
+        with self.assertRaises(stories.StoryError):
+            self.write()
+        code, _, err = run_cli("story", "mule-returns", "--dir", self.root, "--yes",
+                               "--no-serve")
+        self.assertEqual(code, 2)
+        self.assertIn("cannot be read", err)
+        self.assertNotIn("Traceback", err)
+
+
 class CommandTests(TempDir):
     def test_story_command_writes_the_store_and_prints_the_next_commands(self):
         code, out, err = run_cli("story", "mule-returns", "--dir", self.root, "--yes",
@@ -227,6 +252,30 @@ class CommandTests(TempDir):
             code, out, err = run_cli("quickstart", "--dir", demo, "--yes", "--no-serve")
         self.assertEqual(code, 0, err)
         self.assertIn("Scenario attack-02", out)
+
+    def test_quickstart_still_refuses_an_empty_scenario(self):
+        code, _, err = run_cli("quickstart", "--scenario", "", "--dir", self.root, "--yes",
+                               "--no-serve")
+        self.assertEqual(code, 2)
+        self.assertIn("there is no scenario", err)
+        self.assertFalse(os.path.exists(self.root))
+
+    def test_a_failure_while_writing_is_one_line_not_a_traceback(self):
+        full = OSError(28, "No space left on device")
+        with mock.patch.object(stories, "run_scripted", side_effect=full):
+            code, _, err = run_cli("story", "mule-returns", "--dir", self.root, "--yes",
+                                   "--no-serve")
+        self.assertEqual(code, 1)
+        self.assertIn("stopped part way", err)
+        self.assertIn(f"delete {self.root}", err)
+
+    def test_a_missing_hold_is_reported_not_raised(self):
+        with mock.patch.object(stories.Written, "held", side_effect=KeyError(J)):
+            code, _, err = run_cli("story", "mule-returns", "--dir", self.root, "--yes",
+                                   "--no-serve")
+        self.assertEqual(code, 1)
+        self.assertIn("did not come out as written", err)
+        self.assertEqual(Store(os.path.join(self.root, "countersign.db")).verify(), (True, None))
 
     def test_a_port_out_of_range_is_refused_before_anything_is_written(self):
         for argv in (("story", "mule-returns"), ("quickstart", "--story", "mule-returns")):

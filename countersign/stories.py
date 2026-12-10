@@ -220,6 +220,22 @@ class Written:
         raise KeyError(payee)
 
 
+def refuse_root(root: str) -> str | None:
+    """Why `root` cannot take a story, or None if it is new or an empty directory."""
+    if not os.path.exists(root):
+        return None
+    if not os.path.isdir(root):
+        return f"{root} exists and is not a directory. Choose another --dir."
+    try:
+        entries = os.listdir(root)
+    except OSError as exc:
+        return f"{root} cannot be read ({exc.strerror or exc}). Choose another --dir."
+    if entries:
+        return (f"{root} already exists and is not empty. Choose another --dir, or delete "
+                "that directory to start again.")
+    return None
+
+
 def _folder(root: str, number: int, last: bool) -> str:
     """The documents of the last task are the inbox; earlier ones are kept by task."""
     return os.path.join(root, "inbox") if last else os.path.join(root, "archive", f"task-{number}")
@@ -275,9 +291,9 @@ def write_story(
         story = STORIES[story]
     say = on_step or (lambda line: None)
     root = os.path.abspath(os.fspath(root))
-    if os.path.exists(root) and (not os.path.isdir(root) or os.listdir(root)):
-        raise StoryError(f"{root} already exists and is not empty. Choose another --dir, or "
-                         "delete that directory to start again.")
+    refused = refuse_root(root)
+    if refused:
+        raise StoryError(refused)
     now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
     scenario, dates = plan(story, now)
     tasks = scenario.tasks()
@@ -389,7 +405,8 @@ def next_steps(written: Written) -> list[str]:
     opened = written.held(story.open_payee)
     compared = written.held(story.compare_payee)
     hold, other = opened.answer["hold_id"], compared.answer["hold_id"]
-    earlier = [one for one in written.asked if one.rejected]
+    earlier = [one for one in written.asked
+               if one.rejected and one.attempt.account == story.account]
     py = f"{_python()} -m countersign"
     db, inbox = shlex.quote(written.db), shlex.quote(written.inbox)
     path = written.graph or graph_beside(written.db)
@@ -403,8 +420,11 @@ def next_steps(written: Written) -> list[str]:
         f"({opened.attempt.payee}) and compare it with {other} ({compared.attempt.payee}):",
         "     the same rules and the same reason. The difference is on the card's Connections "
         "panel,",
-        f"     from the graph: {fmt_iban(iban)} was rejected as the wrong account before"
-        + (f", {_for_whom(earlier[0], opened)}." if earlier else "."),
+        f"     from the graph: a person rejected {fmt_iban(iban)} as the wrong account before.",
+    ]
+    lines += [f"     The story wrote that rejection {_for_whom(one, opened)}: it says the "
+              f"account is wrong for {one.attempt.payee}, nothing more." for one in earlier]
+    lines += [
         "  2. Everything the graph knows about that account:",
         f"       {py} graph account {iban} --graph {graph}",
         f"  3. Where {hold}'s account came from and why it waits:",
@@ -527,10 +547,10 @@ def run_command(args: argparse.Namespace) -> int:
         return _fail(f"--port must be a number from 0 to 65535, not {args.port}.")
     if not args.yes and not is_terminal():
         return _fail("signing the story's mandate needs a person at a terminal (or pass --yes).")
-    root = os.path.abspath(args.dir or f"countersign-{story.id}")
-    if os.path.exists(root) and (not os.path.isdir(root) or os.listdir(root)):
-        return _fail(f"{root} already exists and is not empty. Choose another --dir, or delete "
-                     "that directory to start again.")
+    root = os.path.abspath(f"countersign-{story.id}" if args.dir is None else args.dir)
+    refused = refuse_root(root)
+    if refused:
+        return _fail(refused)
     now = datetime.now(timezone.utc).replace(microsecond=0)
     scenario, _ = plan(story, now)
     print(f"Story {story.id}: {story.title}")
@@ -555,12 +575,18 @@ def run_command(args: argparse.Namespace) -> int:
         written = write_story(story, root, now=now, on_step=print)
     except StoryError as exc:
         return _fail(str(exc))
-    except (StoreError, ValueError, KeyError) as exc:
+    except (StoreError, ValueError, KeyError, OSError) as exc:
         return _fail(f"the story stopped part way ({exc}); delete {root} and run it again.", 1)
+    try:
+        summary, steps = report(written), next_steps(written)
+    except KeyError as exc:
+        # Only if the guard stopped holding a payment the story expects it to hold.
+        return _fail(f"the story did not come out as written: no held payment for {exc}. "
+                     f"The database in {root} is intact; delete it and run the story again.", 1)
     print()
-    print("\n".join(report(written)))
+    print("\n".join(summary))
     print()
-    print("\n".join(next_steps(written)))
+    print("\n".join(steps))
     print()
     if args.no_serve:
         return 0

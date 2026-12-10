@@ -91,7 +91,7 @@ def _command(args: argparse.Namespace) -> int:
         from .stories import run_command
 
         return run_command(args)
-    scenario = BY_ID.get(args.scenario or DEFAULT_SCENARIO)
+    scenario = BY_ID.get(DEFAULT_SCENARIO if args.scenario is None else args.scenario)
     if scenario is None:
         return _fail(f"there is no scenario {show(args.scenario, 40)}. "
                      f"Scenarios: {', '.join(sorted(one_task_ids()))}.")
@@ -100,7 +100,7 @@ def _command(args: argparse.Namespace) -> int:
         return _fail(refused)
     if not args.yes and not is_terminal():
         return _fail("signing the demo mandate needs a person at a terminal (or pass --yes).")
-    root = os.path.abspath(args.dir or DEFAULT_DIR)
+    root = os.path.abspath(DEFAULT_DIR if args.dir is None else args.dir)
     db = os.path.join(root, DB_NAME)
     inbox = os.path.join(root, "inbox")
     receipts = os.path.join(root, "receipts.jsonl")
