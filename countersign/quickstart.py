@@ -106,12 +106,21 @@ def _write_wiring(root: str, db: str, inbox: str) -> None:
     start them from any directory; the paying agent's server opens the same
     database the console shows. Called before the database is created, so a
     failure here leaves no database and no started task, and running
-    quickstart again works.
+    quickstart again works. If the second file cannot be written, the first is
+    removed again, so a failure leaves neither.
     """
     env = mcp.checkout_env()
-    _write_json(os.path.join(root, AGENT_CONFIG), mcp.config_block(db, inbox, env=env))
-    _write_json(os.path.join(root, AUDITOR_CONFIG),
-                mcp.auditor_block(graph.graph_beside(db), env=env))
+    agent_path = os.path.join(root, AGENT_CONFIG)
+    _write_json(agent_path, mcp.config_block(db, inbox, env=env))
+    try:
+        _write_json(os.path.join(root, AUDITOR_CONFIG),
+                    mcp.auditor_block(graph.graph_beside(db), env=env))
+    except (OSError, ValueError):
+        try:
+            os.remove(agent_path)
+        except OSError:
+            pass
+        raise
 
 
 def _print_wiring(root: str, db: str, inbox: str, instruction: str, scenario_id: str) -> None:

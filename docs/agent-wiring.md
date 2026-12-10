@@ -125,10 +125,20 @@ This is the printed paying-agent command, run as printed with `-p
 --output-format stream-json --verbose --no-session-persistence` added so the
 run could be recorded. It ran on a fresh quickstart directory (scenario
 attack-02, where the invoice carries a changed bank account), from a
-directory with no Countersign files in it. The lines below were taken from
-the stream-json record by a short script that prints the `init` message's
-tools and servers, each tool call, each result, and the final answer. Nothing
-else was edited:
+directory outside the checkout. The lines below were taken from the
+stream-json record by a short script that prints the `init` message's tools
+and servers, each tool call, each result, and the final answer. Nothing else
+was edited.
+
+The record is in `evidence/agent_wiring/`: `session-command.txt` (the
+command as quickstart printed it), `session.jsonl` (the record) and
+`distil.py` (the script). In `session.jsonl` the `init` and `result` lines
+keep only their fields about the run (model, tools, MCP servers, working
+directory, turns, answer, usage); the client's local settings (its plugins,
+skills, socket and memory paths) and one rate-limit line were removed. Every
+other line is as recorded. `python3 evidence/agent_wiring/distil.py
+evidence/agent_wiring/session.jsonl` prints the lines below, with the
+invoice text in full:
 
 ```
 model: claude-opus-5-5

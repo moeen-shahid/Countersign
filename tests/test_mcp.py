@@ -1379,6 +1379,9 @@ class QuickstartWiringTests(unittest.TestCase):
             self.assertIn("could not write the MCP configuration", err.getvalue())
             self.assertEqual(out.getvalue(), "")
             self.assertFalse(os.path.exists(os.path.join(root, "countersign.db")))
+            # The paying agent's file, written first, is removed again: no
+            # configuration is left pointing at a database that does not exist.
+            self.assertFalse(os.path.exists(os.path.join(root, "mcp-agent.json")))
 
             os.rmdir(blocker)
             out = io.StringIO()
