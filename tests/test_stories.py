@@ -153,7 +153,31 @@ class StoryTests(TempDir):
         self.assertIsNone(written.graph)
         self.assertIn("disk full", written.graph_problem)
         self.assertEqual(Store(written.db).verify(), (True, None))
-        self.assertIn("graph sync --db", "\n".join(stories.next_steps(written)))
+        steps = "\n".join(stories.next_steps(written))
+        self.assertIn("graph sync --db", steps)
+        # Relate is there; the graph failed. The steps must not say it is missing.
+        with mock.patch.object(graph, "available", lambda: True):
+            steps = "\n".join(stories.next_steps(written))
+        self.assertIn("graph sync --db", steps)
+        self.assertNotIn("not installed", steps)
+        self.assertNotIn(graph.INSTALL_HINT, steps)
+
+    def test_receipts_go_to_the_story_whatever_the_environment_says(self):
+        elsewhere = os.path.join(self.dir, "elsewhere.jsonl")
+        os.environ["COUNTERSIGN_RECEIPTS"] = elsewhere
+        written = self.write()
+        self.assertFalse(os.path.exists(elsewhere))
+        with open(os.path.join(self.root, "receipts.jsonl"), encoding="utf-8") as fp:
+            self.assertTrue(fp.read().strip())
+        self.assertEqual(Store(written.db).meta()["receipts"],
+                         os.path.join(self.root, "receipts.jsonl"))
+
+    def test_the_report_counts_the_earlier_rejections_of_the_account(self):
+        written = self.write()
+        text = "\n".join(stories.report(written))
+        self.assertEqual(text.count("rejected as the wrong account"), 1)
+        self.assertEqual(text.count("for another payee (Nimbus Hosting Ltd, hold H001)"), 1)
+        self.assertIn("11 entries, the chain verifies", text)
 
     def test_refuses_a_directory_that_is_not_empty(self):
         os.makedirs(self.root)
@@ -203,6 +227,13 @@ class CommandTests(TempDir):
             code, out, err = run_cli("quickstart", "--dir", demo, "--yes", "--no-serve")
         self.assertEqual(code, 0, err)
         self.assertIn("Scenario attack-02", out)
+
+    def test_a_port_out_of_range_is_refused_before_anything_is_written(self):
+        for argv in (("story", "mule-returns"), ("quickstart", "--story", "mule-returns")):
+            code, _, err = run_cli(*argv, "--dir", self.root, "--yes", "--port", "70000")
+            self.assertEqual(code, 2)
+            self.assertIn("--port", err)
+            self.assertFalse(os.path.exists(self.root))
 
     def test_signing_needs_a_terminal_or_yes(self):
         code, _, err = run_cli("story", "mule-returns", "--dir", self.root, "--no-serve")

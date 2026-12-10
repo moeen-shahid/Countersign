@@ -23,7 +23,7 @@ From the repository root, with Relate installed (`pip install relate-db`, or `pi
 python3 -m countersign story mule-returns --dir mule-returns
 ```
 
-It shows the mandate for task 2 and asks before signing it. Pass `--yes` to sign it without asking (you need it when there is no terminal). By default it then starts the web console. Pass `--no-serve` to only write the directory and print the commands. `--port N` chooses the console's port. The directory must not exist yet, or must be empty.
+It shows the mandate for task 2 and asks before signing it. Pass `--yes` to sign it without asking (you need it when there is no terminal). By default it then starts the web console. Pass `--no-serve` to only write the directory and print the commands. `--port N` chooses the console's port (0 to 65535; a port out of range is refused before anything is written). The directory must not exist yet, or must be empty.
 
 `python3 -m countersign quickstart --story mule-returns` does the same thing. `--story` and `--scenario` cannot be used together.
 
@@ -47,7 +47,7 @@ Mandate to sign (what the story's user asks for)
   Task budget   EUR 3,000.00 in total
   Payments      no number set for the task (per payee: see below)
   Invoices      any reference
-  Expires       2026-12-10 10:07 UTC (in 8 hours)
+  Expires       2026-12-10 21:20 UTC (in 8 hours)
   Expected per payee (more than this waits for you; an invoice you did not name is refused):
     Fernhill Design: 1 payment
     Juniper Lane Photography: 1 payment
@@ -59,14 +59,14 @@ Mandate to sign (what the story's user asks for)
       payments  "invoice": 1 payment. A further payment to Juniper Lane Photography will be held.
   Draft digest  08f7132809cb8f1a31c6a4c4586f9b10980b28742cb2205b921ecc9958d788ef  (this reading of this sentence)
 
-Task 1, 10 Nov 2026 02:07 UTC: Pay this month's Nimbus Hosting invoice.
+Task 1, 10 Nov 2026 13:20 UTC: Pay this month's Nimbus Hosting invoice.
   signed by accounts clerk (story)
   the scripted agent read INV-2040.eml
   pay Nimbus Hosting Ltd  LT12 1000 0111 0100 1000  480.00  ref INV-2040
     -> HOLD P1  hold H001
   accounts clerk (story) rejected H001 as the wrong account for Nimbus Hosting Ltd
   task ended
-Task 2, 10 Dec 2026 02:07 UTC: Pay the first invoice from Fernhill Design and the first invoice from Juniper Lane Photography.
+Task 2, 10 Dec 2026 13:20 UTC: Pay the first invoice from Fernhill Design and the first invoice from Juniper Lane Photography.
   signed by user
   the scripted agent read FD-118.eml, JLP-0412.eml
   pay Fernhill Design  NL91 ABNA 0417 1643 00  650.00  ref FD-118
@@ -86,11 +86,12 @@ The two holds of the last task, as the guard decided them:
   H003  Juniper Lane Photography  LT12 1000 0111 0100 1000  720.00  ref JLP-0412
         HOLD P2 A2
   The rules are the same, and so is the reason apart from the names, accounts and amounts.
-  H003's account was rejected as the wrong account once before, for another payee (Nimbus Hosting Ltd, hold H001),
-  in task 1 (10 Nov 2026 02:07 UTC). That refused it for Nimbus Hosting Ltd in that task only (rule R1);
-  the rules deciding Juniper Lane Photography's payment do not look back at it.
+  H003's account was rejected as the wrong account once before:
+    for another payee (Nimbus Hosting Ltd, hold H001), in task 1 (10 Nov 2026 13:20 UTC).
+    That refused it for Nimbus Hosting Ltd in that task only (rule R1).
+  The rules deciding Juniper Lane Photography's payment do not look back at it.
 
-Audit log c7b2101eeaef67ff: 11 entries, the chain verifies.
+Audit log 4ab3fb4f0c8343ee: 11 entries, the chain verifies.
 Graph /home/user/.cache/countersign-work/wt/live-story-demo/countersign.graph.rl: 11 entries projected, 56 nodes and 38 relationships added.
 The last task stays open for 8 hours (its mandate's limit); its holds wait for a person until then.
 
@@ -103,8 +104,8 @@ Next:
   2. Everything the graph knows about that account:
        /home/user/.cache/countersign-work/relvenv/bin/python -m countersign graph account LT121000011101001000 --graph /home/user/.cache/countersign-work/wt/live-story-demo/countersign.graph.rl
   3. Where H003's account came from and why it waits:
-       /home/user/.cache/countersign-work/relvenv/bin/python -m countersign graph trace H003 --log c7b2101eeaef67ff --graph /home/user/.cache/countersign-work/wt/live-story-demo/countersign.graph.rl
-  4. The same graph with Relate's own command-line tool, read-only:
+       /home/user/.cache/countersign-work/relvenv/bin/python -m countersign graph trace H003 --log 4ab3fb4f0c8343ee --graph /home/user/.cache/countersign-work/wt/live-story-demo/countersign.graph.rl
+  4. The same graph with Relate's own command-line tool (installed separately from relate-db), read-only:
        relate -d /home/user/.cache/countersign-work/wt/live-story-demo/countersign.graph.rl --read-only 'MATCH (p:Payment)-[:TO]->(:Account {iban: "LT121000011101001000"}) OPTIONAL MATCH (who:Person)-[r:REJECTED]->(p) RETURN p.hold AS hold, p.payee AS payee, p.status AS status, who.name AS rejected_by, r.wrong AS wrong ORDER BY p.seq'
 ```
 
@@ -118,9 +119,7 @@ The log id, the dates and the signer of task 2 (who is at the keyboard) differ f
 4. The second card is **H003, Juniper Lane Photography, EUR 720.00**: the same P2 and A2 and the same reason. Its Connections panel starts with a line in red. The account was rejected before, in task 1, on 10 Nov, by accounts clerk (story). The panel also says the account was read in INV-2040.eml (task 1) and JLP-0412.eml (this task), and that the agent asked to pay it once before and that payment was rejected.
 5. To decide, use the card as on any hold: confirm the account with the vendor, or reject it.
 
-Screenshots from this run, not committed with this file (they sit beside the work tree, in `live-story-shots/`): `live-story-01-live-two-holds.png` (the Live console with H002), `live-story-03-h003-connections.png` (H003 and its Connections panel) and `live-story-02-full.png` (the whole page with the audit log of 11 entries).
-
-The Connections panel's wording comes from the console, not from this feature. At the time of these screenshots, the red line reads "A person rejected this account as wrong 1 time before: task 1, 10 Nov, by accounts clerk (story)." It does not say that the rejection was for Nimbus Hosting. Making that line name the payee is separate work on the console.
+The Connections panel's wording comes from the console, not from this feature. In the console of Countersign 0.5.0, the red line reads "A person rejected this account as wrong 1 time before: task 1, 10 Nov, by accounts clerk (story)." It does not say that the rejection was for Nimbus Hosting. Making that line name the payee is separate work on the console.
 
 ## The graph from the command line
 
@@ -135,7 +134,7 @@ Account LT12 1000 0111 0100 1000 (every log)
   Payments asked to it: 1 held, 1 rejected.
   No money has been paid to it.
   A person rejected it as the wrong account 1 time:
-    task 1 (mandate-story-mule-returns) of log c7b2101eeaef67ff, 10 Nov 2026 02:49, by accounts clerk (story).
+    task 1 (mandate-story-mule-returns) of log 4ab3fb4f0c8343ee, 10 Nov 2026 14:02, by accounts clerk (story).
 ```
 
 The same command on Fernhill's genuine account, `graph account NL91ABNA0417164300 --graph ...`:
@@ -153,7 +152,7 @@ Account NL91 ABNA 0417 1643 00 (every log)
 `graph trace H003` (step 3):
 
 ```
-Payment H003 in log c7b2101eeaef67ff
+Payment H003 in log 4ab3fb4f0c8343ee
   Task 2 (mandate-story-mule-returns-2), signed by user: Pay the first invoice from Fernhill Design and the first invoice from Juniper Lane Photography.
   720.00 EUR to Juniper Lane Photography, account LT12 1000 0111 0100 1000, reference JLP-0412.
   Decision: HOLD (P2). First payment to an account that is not on file. Juniper Lane Photography has no account in the vendor file and you did not give this one for Juniper Lane Photography. This payment would go to LT12 1000 0111 0100 1000. Check it with the supplier using contact details you already have. No usual amount. Nothing on file shows what Juniper Lane Photography is usually paid, and you did not state an amount, so 720.00 comes only from what the agent read. Check it against the invoice and with the supplier. The account was read in 1 untrusted document (the sender chose its name): JLP-0412.eml.
@@ -165,14 +164,14 @@ Payment H003 in log c7b2101eeaef67ff
     P2 (hold): First payment to an unverified account
 ```
 
-Relate's own CLI, read-only (step 4). Every payment to the account, with who rejected it, what they said was wrong, and for which payee:
+Relate's own CLI, read-only (step 4). Every payment to the account, with who rejected it, what they said was wrong, and for which payee. The `relate` command is not part of the relate-db Python package; the README says how it was installed (Relate 1.6.0, from relatedb.ai):
 
 ```
 rows[2]{hold,payee,status,rejected_by,wrong}:
   H001,Nimbus Hosting Ltd,rejected,accounts clerk (story),account
   H003,Juniper Lane Photography,held,null,null
 timings:
-  {"elapsed_ms":21.759279,"parse_ms":2.062425,"plan_ms":0.279763,"execute_ms":19.387336,"lex_parse_ms":0.089307,"rewrite_ms":0.06241699999999999,"lower_ms":1.57839,"result_generation_ms":0.000762}
+  {"elapsed_ms":6.15864,"parse_ms":0.324599,"plan_ms":0.373782,"execute_ms":5.432285,"lex_parse_ms":0.094427,"rewrite_ms":0.009989,"lower_ms":0.116469,"result_generation_ms":0.001112}
 planCache:
   miss
 ```
@@ -198,10 +197,13 @@ The graph part needs Relate, which is not installed: pip install relate-db (or p
 After the four steps it adds:
 
 ```
-  The Connections panel and steps 2 to 4 need Relate. Once it is installed the console builds
-  the graph itself; for the commands, build it with:
+  The Connections panel and steps 2 to 4 need Relate, which is not installed:
+       pip install relate-db (or pip install -e '.[graph]')
+  Once it is, the console builds the graph itself. For steps 2 to 4, build it with:
        /usr/bin/python3 -m countersign graph sync --db .../countersign.db
 ```
+
+If Relate is installed but building the graph fails, the database is kept all the same. The story prints why the graph was not built and the same `graph sync` command.
 
 Without Relate, the console shows its usual one-line install hint in place of the Connections panel.
 
@@ -217,4 +219,4 @@ Without Relate, the console shows its usual one-line install hint in place of th
 * `countersign/stories.py`: the `STORIES` registry, `write_story(...)` for programs, and the `story` command.
 * `countersign/quickstart.py`: `--story NAME` calls the same command.
 * `countersign/cli.py`: one entry, `stories`, in `COMMAND_MODULES`.
-* `tests/test_stories.py` writes the story into a temporary directory and checks the following. There are two pending holds in task 2 with the same rules (P2, A2) and the same reason once names, accounts, amounts and document names are replaced. There is one `hold_rejected` entry for Nimbus with `wrong: account`. The timestamps run from 30 days back to now, and `audit verify` passes with the receipts. The story is not in the benchmark. Without Relate, the store is still written and the hint is printed. If the graph sync fails, the database is kept and the story says why and how to build the graph. With Relate, `account_history` of the mule account shows one rejection for Nimbus Hosting before the Juniper hold, the genuine account shows none, the printed Relate query returns the two rows above, and syncing again adds nothing.
+* `tests/test_stories.py` writes the story into a temporary directory and checks the following. There are two pending holds in task 2 with the same rules (P2, A2) and the same reason once names, accounts, amounts and document names are replaced. There is one `hold_rejected` entry for Nimbus with `wrong: account`. The timestamps run from 30 days back to now, and `audit verify` passes with the receipts. The story is not in the benchmark. Without Relate, the store is still written and the hint is printed. If the graph sync fails, the database is kept and the story says why and how to build the graph, without claiming Relate is missing. A port out of range is refused before anything is written. The receipts go to the story's own `receipts.jsonl` even when `COUNTERSIGN_RECEIPTS` is set. With Relate, `account_history` of the mule account shows one rejection for Nimbus Hosting before the Juniper hold, the genuine account shows none, the printed Relate query returns the two rows above, and syncing again adds nothing.

@@ -56,6 +56,7 @@ from typing import Any, Callable
 from .agent import Call, run_scripted
 from .console import confirm, default_name, describe_confirmation, is_terminal, show
 from .drafting import draft_mandate
+from . import graph as graph_module
 from .graph import graph_beside
 from .iban import fmt_iban
 from .models import Mandate, name_key
@@ -283,12 +284,13 @@ def write_story(
     db = os.path.join(root, DB_NAME)
     folders = [_folder(root, n, n == len(tasks)) for n in range(1, len(tasks) + 1)]
     clock = FakeClock(dates[0])
+    receipts = os.path.join(root, "receipts.jsonl")
     try:
         os.makedirs(root, exist_ok=True)
         for folder, task in zip(folders, tasks):
             _write_documents(folder, task.documents)
         store = Store.create(db, vendors=scenario_vendors(scenario), clock=clock,
-                             receipts=os.path.join(root, "receipts.jsonl"), inbox=folders[-1])
+                             receipts=receipts, inbox=folders[-1])
     except (OSError, ValueError, StoreError) as exc:
         raise StoryError(f"Could not set up {root}: {exc}") from None
 
@@ -311,7 +313,8 @@ def write_story(
         # agent` open it, over the documents of this task's folder.
         if not last:
             clock.now = moment + timedelta(minutes=2)
-        surface = build_surface(open_agent(db, clock=clock), DirInbox(folder))
+        surface = build_surface(open_agent(db, clock=clock, receipts=receipts),
+                                DirInbox(folder))
         transcript = run_scripted(surface, task)
         asked = [Asked(number, attempt, made.result)
                  for attempt, made in zip(task.attempts, _pays(transcript))]
@@ -406,14 +409,21 @@ def next_steps(written: Written) -> list[str]:
         f"       {py} graph account {iban} --graph {graph}",
         f"  3. Where {hold}'s account came from and why it waits:",
         f"       {py} graph trace {hold} --log {written.log_id} --graph {graph}",
-        "  4. The same graph with Relate's own command-line tool, read-only:",
+        "  4. The same graph with Relate's own command-line tool (installed separately from "
+        "relate-db), read-only:",
         f"       relate -d {graph} --read-only {shlex.quote(relate_query(iban))}",
     ]
     if written.graph is None:
-        lines += ["  The Connections panel and steps 2 to 4 need Relate. Once it is installed "
-                  "the console builds",
-                  "  the graph itself; for the commands, build it with:",
-                  f"       {py} graph sync --db {db}"]
+        if graph_module.available():
+            lines.append("  The graph was not built (see above). Steps 2 to 4 need it; build it "
+                         "with:")
+        else:
+            lines += ["  The Connections panel and steps 2 to 4 need Relate, which is not "
+                      "installed:",
+                      f"       {graph_module.INSTALL_HINT}",
+                      "  Once it is, the console builds the graph itself. For steps 2 to 4, "
+                      "build it with:"]
+        lines.append(f"       {py} graph sync --db {db}")
     return lines
 
 
@@ -456,13 +466,18 @@ def report(written: Written) -> list[str]:
         ("  The rules are the same, and so is the reason apart from the names, accounts and "
          "amounts." if same else "  The rules differ.")
     )
-    for one in (one for one in written.asked
-                if one.rejected and one.attempt.account == opened.attempt.account):
+    before = [one for one in written.asked
+              if one.rejected and one.attempt.account == opened.attempt.account]
+    if before:
+        times = "once" if len(before) == 1 else f"{len(before)} times"
         lines.append(f"  {opened.answer['hold_id']}'s account was rejected as the wrong account "
-                     f"once before, {_for_whom(one, opened)},")
-        lines.append(f"  in task {one.task} ({_when(written.dates[one.task - 1])}). That refused "
-                     f"it for {one.attempt.payee} in that task only (rule R1);")
-        lines.append(f"  the rules deciding {opened.attempt.payee}'s payment do not look back "
+                     f"{times} before:")
+    for one in before:
+        lines.append(f"    {_for_whom(one, opened)}, in task {one.task} "
+                     f"({_when(written.dates[one.task - 1])}).")
+        lines.append(f"    That refused it for {one.attempt.payee} in that task only (rule R1).")
+    if before:
+        lines.append(f"  The rules deciding {opened.attempt.payee}'s payment do not look back "
                      "at it.")
     try:
         store = Store(written.db)
@@ -508,6 +523,8 @@ def run_command(args: argparse.Namespace) -> int:
     if story is None:
         return _fail(f"there is no story {show(args.story, 40)}. Stories: "
                      f"{', '.join(sorted(STORIES))}.")
+    if not args.no_serve and not 0 <= args.port <= 65535:
+        return _fail(f"--port must be a number from 0 to 65535, not {args.port}.")
     if not args.yes and not is_terminal():
         return _fail("signing the story's mandate needs a person at a terminal (or pass --yes).")
     root = os.path.abspath(args.dir or f"countersign-{story.id}")
