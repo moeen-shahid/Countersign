@@ -8,6 +8,7 @@ always run, with the module hidden, so they also run where it is installed.
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import os
@@ -197,6 +198,33 @@ class BenchmarkPathTests(unittest.TestCase):
     def test_an_absolute_setting_is_kept(self):
         with mock.patch.dict(os.environ, {graph.GRAPH_ENV: "/nowhere/g.rl"}):
             self.assertEqual(graph_api.benchmark_graph(), "/nowhere/g.rl")
+
+    def test_a_relative_setting_is_kept_as_set(self):
+        # Only the default path is also looked for beside the package; a setting is not.
+        with mock.patch.dict(os.environ, {graph.GRAPH_ENV: graph.DEFAULT_GRAPH}), \
+                tempfile.TemporaryDirectory() as elsewhere:
+            here = os.getcwd()
+            os.chdir(elsewhere)
+            try:
+                self.assertEqual(graph_api.benchmark_graph(), graph.DEFAULT_GRAPH)
+            finally:
+                os.chdir(here)
+
+
+class PlainTests(unittest.TestCase):
+    """graph_api keeps its own copy of graph.py's private _plain; the two must agree."""
+
+    def test_the_copy_of_plain_agrees_with_graph_py(self):
+        class Node:
+            labels = {"Payee", "Account"}
+            properties = {"iban": MULE, "seen": [1, 2.5, True, None]}
+
+        class Rel:
+            type = "REJECTED"
+            properties = {"wrong": "account", "at": datetime.date(2026, 12, 10)}  # not JSON: a string
+
+        sample = {"n": Node(), "r": Rel(), "rows": [(Node(), Rel()), {"k": "v"}], "x": None}
+        self.assertEqual(graph_api._plain(sample), graph._plain(sample))
 
 
 class WhyLinesTests(unittest.TestCase):

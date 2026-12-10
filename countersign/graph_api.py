@@ -164,11 +164,11 @@ def _connection(app: Any, source: str) -> Iterator[tuple[Any, str | None]]:
 
 
 def benchmark_graph() -> str:
-    """The benchmark graph's path. `graph.default_graph()` is relative to the
-    working directory unless $COUNTERSIGN_GRAPH says otherwise; a console
-    started elsewhere finds the committed graph beside its own package."""
+    """The benchmark graph's path: $COUNTERSIGN_GRAPH exactly as set, else the
+    committed graph, looked for from the working directory and then beside the
+    package, so a console started elsewhere still finds it."""
     path = graph.default_graph()
-    if os.path.isabs(path) or os.path.isfile(path):
+    if os.environ.get(graph.GRAPH_ENV) or os.path.isabs(path) or os.path.isfile(path):
         return path
     beside = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), path)
     return beside if os.path.isfile(beside) else path
@@ -203,7 +203,7 @@ def _rows(conn: Any, cypher: str, **params: Any) -> list[dict[str, Any]]:
 def _plain(value: Any) -> Any:
     """Nodes and relationships in a result as maps, so the answer is JSON.
     (The same as graph.py's own helper; kept here so this module depends only on
-    graph.py's public functions.)"""
+    graph.py's public functions. A test checks that the two still agree.)"""
     if isinstance(value, (list, tuple)):
         return [_plain(v) for v in value]
     if isinstance(value, dict):

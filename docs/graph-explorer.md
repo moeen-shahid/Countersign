@@ -63,9 +63,11 @@ There are three graphs to pick from at the top:
   to date with the log first, as the Connections panel does.
 * **Benchmark graph**: the committed graph of all 189 scenarios
   (`graph/countersign.rl`, or `$COUNTERSIGN_GRAPH`). It is opened read-only.
-  The relative path is looked for from the directory the console was started
-  in, then in the checkout the `countersign` package is in. With an installed
-  package and no checkout, set `$COUNTERSIGN_GRAPH` to the file.
+  The default relative path is looked for from the directory the console was
+  started in, then in the checkout the `countersign` package is in. A
+  `$COUNTERSIGN_GRAPH` setting is used exactly as given (a relative one from
+  the console's directory). With an installed package and no checkout, set
+  `$COUNTERSIGN_GRAPH` to the file.
 
 On the picture:
 
