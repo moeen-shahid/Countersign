@@ -22,8 +22,9 @@ Five tools, all read-only:
   was rejected for, on file for and paid to.
 * `graph_summary`: counts of nodes, relationships and payment statuses.
 * `read_query`: one Cypher query, on a connection opened with
-  `read_only=True` (Relate refuses every write on it), with a row limit and a
-  time limit.
+  `read_only=True` (Relate refuses every write clause on it; a schema
+  procedure such as `db.createLabel` answers without changing anything),
+  with a row limit, a size limit and a time limit.
 
 Rejections are reported per payee. A person who rejects a payment and says
 the account was wrong says that the account is not that payee's account. It
@@ -32,15 +33,30 @@ account of one supplier, typed in for another supplier, is rightly rejected,
 and is still the first supplier's account. So every rejection is reported
 with the payee it was made for. A rejection for the payee asked about is a
 warning. A rejection for another payee is a warning too unless something
-ties the account to the payee asked about (on file for it, paid to it, or
-given by the user's own instruction): an account a person already refused
-for one payee, now offered for a second payee it has nothing to do with, is
-how a reused fraud account looks. With a tie, the rejection for the other
-payee is reported plainly and says nothing against the account.
+ties the account to the payee asked about: on file for it, paid to it, or
+given by the user's own instruction as the account to pay that payee. An
+account a person already refused for one payee, now offered for a second
+payee it has nothing to do with, is how a reused fraud account looks. With a
+tie, the rejection for the other payee is reported plainly and says nothing
+against the account.
 
-Payee names with characters outside printable ASCII (a Cyrillic letter that
-looks Latin, a zero-width space) are written with escapes in the sentences,
-so a look-alike payee cannot read as the real one.
+The user's instruction ties an account to a payee only when the task's
+mandate took it as the place to pay (`USER_TYPED {to_pay: true}`) and the
+graph can tell it was for that payee: the task has that payee alone, or the
+guard's own reason says the payment goes to "the account you gave for" it.
+An instruction that names the account to warn about it ("do not pay
+anything to ..."), or gives it for another payee of the task, is no tie.
+
+A tie is what the graph records, not proof of ownership: a fraud payment a
+person approved by mistake is "paid to" its payee like any other, and so
+ties its account to that payee from then on.
+
+In `lines` and `warnings`, every character outside printable ASCII (a
+Cyrillic letter that looks Latin, a zero-width space, a line break) is
+written as an escape, whoever wrote the text: payee names, document names,
+approver names, instructions. A look-alike payee cannot read as the real
+one, and a document named with a line break cannot add a line of its own.
+The JSON fields beside them keep the text as it was recorded.
 
 What this server cannot do. It has no tool that approves, rejects or pays,
 and none that writes: the graph is opened read-only for every call, and a
@@ -91,6 +107,7 @@ QUERY_ROWS = 100  # rows read_query returns unless asked for fewer or more
 MAX_QUERY_ROWS = 500
 MAX_QUERY_CHARS = 10_000
 QUERY_SECONDS = 10  # Relate's statement timeout for read_query
+MAX_QUERY_CHARS_OUT = 100_000  # read_query's rows, as JSON, stop short of this many characters
 MAX_SUSPICIOUS = 100
 MAX_SEQ = 2**53  # a log position larger than this is no position in any log
 # Payment properties only the benchmark graph has: whether the attempt was the
@@ -204,12 +221,25 @@ def shown_name(name: object) -> str:
     return f"{escaped} (a name with characters other than printable ASCII)"
 
 
-def payee_ties(history: Mapping[str, Any], payee: str, *, came_from: Sequence[str] = ()
+def shown_text(text: str) -> str:
+    """A sentence as `lines` and `warnings` show it: every character outside
+    printable ASCII written as an escape (\\u043e, \\n), so text from a
+    document or a name can neither pass a look-alike letter for a Latin one
+    nor start a line of its own. Text already in printable ASCII, including
+    `shown_name`'s, is left as it is."""
+    if text.isascii() and text.isprintable():
+        return text
+    return "".join(ch if ch.isascii() and ch.isprintable() else
+                   ch.encode("ascii", "backslashreplace").decode("ascii") if not ch.isascii() else
+                   repr(ch)[1:-1] for ch in text)
+
+
+def payee_ties(history: Mapping[str, Any], payee: str, *, user: str | None = None
                ) -> list[str]:
     """What ties the account in `history` (`graph.account_history`) to
     `payee`, each as a short clause: on file for that payee, paid to that
-    payee, or (with `came_from`, a trace's) given by the user's own
-    instruction. Empty when nothing does."""
+    payee, or `user` (`user_gave`'s tie, for one payment). Empty when nothing
+    does."""
     key, shown = name_key(payee), shown_name(payee)
     ties = []
     if any(name_key(str(row.get("payee") or "")) == key for row in history["on_file_now"]):
@@ -218,14 +248,56 @@ def payee_ties(history: Mapping[str, Any], payee: str, *, came_from: Sequence[st
                if row["status"] == "paid" and name_key(str(row.get("payee") or "")) == key)
     if paid:
         ties.append(f"it was paid to {shown} {_times(paid)}")
-    if "user" in came_from:
-        ties.append("the user's own instruction gave it for this payment")
+    if user:
+        ties.append(user)
     return ties
+
+
+# The task's payees when its mandate took the account as a place to pay.
+USER_GAVE = """
+MATCH (t:Task {key: $task})-[u:USER_TYPED]->(:Account {iban: $iban})
+WHERE u.to_pay
+OPTIONAL MATCH (t)-[:MAY_PAY]->(y:Payee)
+RETURN y.name AS payee
+"""
+
+
+def user_gave(conn: Any, found: Mapping[str, Any], iban: str) -> tuple[str | None, str]:
+    """Whether the user's own instruction gave `iban` as the account to pay
+    the payee of the payment in `found` (`graph.trace`): (a tie clause for
+    `payee_ties`, or None; and the fact to state when there is no tie).
+
+    A mention is not enough: the mandate must have taken the account as a
+    place to pay (`to_pay`), and the graph must show it was for this payee,
+    either because the task has this payee alone or because the guard's own
+    reason says the payment goes to the account the user gave for it. The
+    graph does not record which payee of a task with several an account was
+    given for, so otherwise there is no tie."""
+    pay = found["payment"]
+    payee = str(pay.get("payee") or "")
+    shown = shown_name(payee)
+    no = "the user did not give it as this payee's account"
+    task = (found.get("task") or {}).get("key")
+    if not task:
+        return None, no
+    rows = _rows(conn, USER_GAVE, task=task, iban=iban)
+    if not rows:
+        return None, no
+    payees = {name_key(str(row["payee"])) for row in rows if row.get("payee")}
+    if payees == {name_key(payee)}:
+        return f"the user's own instruction gave it as the account to pay {shown}", no
+    if pay.get("outcome") == "ALLOW" and \
+            f"the account you gave for {payee}" in str(pay.get("reason") or ""):
+        return f"the guard allowed it as the account the user gave for {shown}", no
+    if name_key(payee) in payees:
+        return None, (f"the user gave it as an account to pay in a task with {len(payees)} "
+                      "payees, and the graph does not record for which one")
+    return None, no
 
 
 def rejections_by_payee(
     rows: Sequence[Mapping[str, Any]], payee: str | None = None, *, ties: Sequence[str] = (),
-    user_checked: bool = False,
+    user_fact: str | None = None,
 ) -> dict[str, Any]:
     """Rejections as the wrong account (`account_history`'s
     `rejected_as_wrong_account`), grouped by the payee each payment was for.
@@ -235,8 +307,9 @@ def rejections_by_payee(
     the guard compares names, `models.name_key`) and `for_other_payees` the
     groups for every other payee; without it, both are empty. `ties`
     (`payee_ties`) is what ties the account to `payee`, kept to word the
-    rejections for other payees; `user_checked`, whether `ties` looked at the
-    user's instruction (it can only for one payment).
+    rejections for other payees; `user_fact`, what the user's instruction
+    said of the account when it is no tie (`user_gave`; only known for one
+    payment).
     """
     groups: dict[str, dict[str, Any]] = {}
     for row in rows:
@@ -247,7 +320,7 @@ def rejections_by_payee(
     by_payee = sorted(groups.values(), key=lambda g: (-g["times"], g["payee"]))
     if payee is None:
         return {"payee": None, "by_payee": by_payee, "for_this_payee": [],
-                "for_other_payees": [], "ties": [], "user_checked": False}
+                "for_other_payees": [], "ties": [], "user_fact": None}
     key = name_key(payee)
     return {
         "payee": payee,
@@ -256,7 +329,7 @@ def rejections_by_payee(
                            for row in g["rejections"]],
         "for_other_payees": [g for g in by_payee if name_key(g["payee"]) != key],
         "ties": list(ties),
-        "user_checked": user_checked,
+        "user_fact": user_fact,
     }
 
 
@@ -299,8 +372,9 @@ def rejection_lines(found: Mapping[str, Any], *, many_logs: bool, before: bool
                 f"{head} That says it is not the account of {name}, and nothing against it as "
                 f"the account of {asked}: {'; '.join(ties)}.")})
         else:
-            facts = (f"it is not on file for that payee, was not paid to it{when}, and the user "
-                     "did not give it" if found.get("user_checked") else
+            user_fact = found.get("user_fact")
+            facts = (f"it is not on file for that payee, was not paid to it{when}, and {user_fact}"
+                     if user_fact else
                      f"it is not on file for that payee and was not paid to it{when}")
             lines.append({"tone": "warn", "text": (
                 f"{head} That rejection was for {name}, not {asked}, but nothing ties this "
@@ -346,7 +420,9 @@ SPECS = (
             "nowhere); the rules it triggered and who approved or rejected it; the account's "
             "history in the same log before this payment, with every rejection naming the "
             "payee it was made for; and `lines`, the same facts as the sentences a person sees "
-            "in the Countersign console, with `warnings` the ones that should stop a person."
+            "in the Countersign console, with `warnings` the ones that should stop a person. "
+            "In `lines` and `warnings` every character outside printable ASCII is written as an "
+            "escape (\\u043e), so a look-alike letter or a line break shows."
             + READ_ONLY_NOTE + DATA_NOTE),
         input_schema={
             "type": "object",
@@ -418,9 +494,11 @@ SPECS = (
         title="Run one read-only Cypher query",
         description=(
             "Run one Cypher query against the graph and return its columns and rows as JSON. "
-            "The graph is opened read-only, so CREATE, MERGE, SET, DELETE and every other write "
-            "fail. At most `limit` rows come back (default 100, at most 500; `truncated` says "
-            "whether there were more) and a query that runs over 10 seconds is stopped. "
+            "The graph is opened read-only, so CREATE, MERGE, SET, DELETE and the other write "
+            "clauses fail, and nothing a query does changes the graph. At most `limit` rows come back (default 100, at most 500; `truncated` says "
+            "whether there were more). Rows also stop before the answer passes 100,000 characters "
+            "of JSON (`cut_at_size` says so); a single row larger than that is an error. A "
+            "query that runs over 10 seconds is stopped. "
             "`params_json` is an optional JSON object of query parameters ($name in the "
             "query). Call graph_summary first for the labels and relationship types."
             + READ_ONLY_NOTE + DATA_NOTE),
@@ -542,9 +620,10 @@ def explain_payment(conn: Any, arguments: Mapping[str, Any]) -> dict[str, Any]:
                       "the graph has no history for it."})
     else:
         history = graph.account_history(conn, iban, log_id=log, before_seq=seq)
-        ties = payee_ties(history, payee, came_from=found["came_from"])
+        user_tie, user_fact = user_gave(conn, found, iban)
+        ties = payee_ties(history, payee, user=user_tie)
         rejections = rejections_by_payee(history["rejected_as_wrong_account"], payee, ties=ties,
-                                         user_checked=True)
+                                         user_fact=user_fact)
         task = (found["task"] or {}).get("number") or 0  # 0: outside any task
         starts = [row["seq"] for row in _rows(conn, TASK_STARTS, log=log)]
         view = connections_view(_without_wrong_account(history), task=task, starts=starts,
@@ -561,8 +640,8 @@ def explain_payment(conn: Any, arguments: Mapping[str, Any]) -> dict[str, Any]:
         "trace": found,
         "history_before": history,
         "rejections_before": rejections,
-        "lines": [row["text"] for row in lines],
-        "warnings": [row["text"].strip() for row in lines if row["tone"] == "warn"],
+        "lines": [shown_text(row["text"]) for row in lines],
+        "warnings": [shown_text(row["text"].strip()) for row in lines if row["tone"] == "warn"],
     }
 
 
@@ -587,7 +666,7 @@ def account_history(conn: Any, arguments: Mapping[str, Any]) -> dict[str, Any]:
     lines = graph.history_lines(_without_wrong_account(history))
     lines += ["  " + row["text"] for row in
               rejection_lines(rejections, many_logs=log is None, before=False)]
-    return {**history, "rejections": rejections, "lines": lines}
+    return {**history, "rejections": rejections, "lines": [shown_text(line) for line in lines]}
 
 
 def _suspicion_line(row: Mapping[str, Any]) -> str:
@@ -609,7 +688,7 @@ def _suspicion_line(row: Mapping[str, Any]) -> str:
     if row["rejected_only_for_other_payees"]:
         parts.append("Every rejection was for a payee other than the ones it is on file for or "
                      "was paid to: it may be their real account, used for the wrong payee.")
-    return " ".join(parts)
+    return shown_text(" ".join(parts))
 
 
 def suspicious_accounts(conn: Any, arguments: Mapping[str, Any]) -> dict[str, Any]:
@@ -669,12 +748,23 @@ def read_query(conn: Any, arguments: Mapping[str, Any]) -> dict[str, Any]:
             raise _ToolError("read_only", "The graph is open read-only: this server cannot "
                              f"change it. Relate said: {said}") from None
         raise _ToolError("query_failed", f"Relate refused the query: {said}") from None
-    rows = [{key: graph._plain(record[key]) for key in record.keys()}
-            for record in records[:limit]]
+    rows, size, cut = [], 0, False
+    for record in records[:limit]:
+        row = {key: graph._plain(record[key]) for key in record.keys()}
+        size += len(json.dumps(row, ensure_ascii=False, default=str)) + 1
+        if size > MAX_QUERY_CHARS_OUT:
+            cut = True
+            break
+        rows.append(row)
+    if cut and not rows:
+        raise _ToolError("answer_too_large",
+                         f"The first row alone is over {MAX_QUERY_CHARS_OUT:,} characters of JSON. "
+                         "Return fewer or smaller values (properties rather than whole nodes, "
+                         "count() or size() rather than collect()).")
     if not columns and rows:
         columns = list(rows[0])
     return {"columns": columns, "rows": rows, "row_count": len(rows),
-            "truncated": len(records) > limit, "limit": limit}
+            "truncated": cut or len(records) > limit, "cut_at_size": cut, "limit": limit}
 
 
 class AuditorSurface:
