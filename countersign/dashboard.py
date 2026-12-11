@@ -10,10 +10,14 @@ with a database, the live console on top of `store.Store`.
 
 The HTTP layer (`make_server`, `serve`) is the only part that touches the
 network. It binds to 127.0.0.1 and refuses, in this order: a Host that is not
-this machine, an Origin that is not this server, a path that is not on the
-static whitelist or under /api, an /api call without the console key, a POST
-that is not JSON, and a body over 256 KiB (refused unread). Every answer
-carries the same security headers, and nothing an exception says ever reaches
+this server's own address and port (127.0.0.1 or localhost, so a DNS-rebinding
+page that reaches the port under its own name is refused), an Origin that is
+not this server, a POST with no Origin whose Referer is another site, a path
+that is not on the static whitelist or under /api, an /api call without the
+console key, a POST that is not JSON, and a body over 256 KiB (refused
+unread). Every answer carries the same security headers (a Content-Security-
+Policy that allows only this server's own script and style, no framing, no
+sniffing, no referrer, no caching), and nothing an exception says ever reaches
 the browser: an unexpected error is a plain 500 with the traceback on stderr.
 
 What the console key is and is not: it stops other web pages and other people
@@ -103,7 +107,8 @@ EDITED = "(edited after the fact)"
 
 CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
-    "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    "img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; "
+    "frame-ancestors 'none'"
 )
 SECURITY_HEADERS = (
     ("Content-Security-Policy", CSP),
@@ -111,6 +116,8 @@ SECURITY_HEADERS = (
     ("X-Content-Type-Options", "nosniff"),
     ("Referrer-Policy", "no-referrer"),
     ("Cache-Control", "no-store"),
+    ("Cross-Origin-Opener-Policy", "same-origin"),
+    ("Cross-Origin-Resource-Policy", "same-origin"),
 )
 # The only files this server gives out. Anything else outside /api is a 404.
 STATIC_FILES = {
@@ -176,7 +183,7 @@ LIMITS = (
     "not.",
 )
 
-_LOCAL_HOST = re.compile(r"\A(?:127\.0\.0\.1|localhost)(?::[0-9]{1,5})?\Z", re.IGNORECASE)
+_LOCAL_NAMES = ("127.0.0.1", "localhost")  # the names this server answers to
 _TOKEN = re.compile(r"\A[A-Za-z0-9._~-]{16,200}\Z")
 _AMOUNT_IN_TEXT = re.compile(
     r"(?<![\w.,])(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)\.[0-9]{2}(?![\w]|[.,][0-9])"
@@ -2142,13 +2149,26 @@ def make_handler(app: App, token: str) -> type[BaseHTTPRequestHandler]:
                 pass
 
         def _local(self) -> str | None:
-            """Why this request did not come from this console's own page, or None."""
+            """Why this request did not come from this console's own page, or None.
+
+            The Host must name this server: 127.0.0.1 or localhost with the
+            port it listens on. An Origin, when sent, must be this server. A
+            POST without an Origin must not carry a Referer from anywhere
+            else. A client that sends neither (curl, a script) still needs
+            the console key for every /api call.
+            """
             hosts = self.headers.get_all("Host") or []
-            if len(hosts) != 1 or not _LOCAL_HOST.match(hosts[0].strip()):
-                return "This console only answers on 127.0.0.1."
-            origin = self.headers.get("Origin")
-            if origin is not None and origin != "http://" + hosts[0].strip():
+            port = self.server.server_address[1]
+            if len(hosts) != 1 or not allowed_host(hosts[0], port):
+                return f"This console only answers as 127.0.0.1:{port} or localhost:{port}."
+            here = "http://" + hosts[0].strip().lower()
+            origins = self.headers.get_all("Origin") or []
+            if len(origins) > 1 or (origins and origins[0].strip().lower() != here):
                 return "Requests from another origin are refused."
+            if not origins and self.command not in ("GET", "HEAD"):
+                referers = self.headers.get_all("Referer") or []
+                if len(referers) > 1 or (referers and not same_site(referers[0], here)):
+                    return "Requests from another origin are refused."
             return None
 
         def _body(self) -> Any:
@@ -2217,6 +2237,35 @@ def make_handler(app: App, token: str) -> type[BaseHTTPRequestHandler]:
         do_GET = do_POST = do_HEAD = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = _serve
 
     return Handler
+
+
+def allowed_host(host: str, port: int) -> bool:
+    """True if a Host header names this server: 127.0.0.1 or localhost and its port.
+
+    The port may be left out only when it is 80, as a browser does. Any
+    other name, a name with a trailing dot, or another port is refused, so a
+    page on another site that has pointed its own name at 127.0.0.1 (DNS
+    rebinding) cannot talk to the console.
+    """
+    host = host.strip().lower()
+    name, colon, given = host.rpartition(":")
+    if not colon:
+        name, given = host, ""
+    if name not in _LOCAL_NAMES:
+        return False
+    if given == "":
+        return not colon and port == 80
+    return given == str(port)
+
+
+def same_site(referer: str, here: str) -> bool:
+    """True if a Referer header is a page of this server (`here` is http://host:port)."""
+    try:
+        parts = urlsplit(referer.strip())
+    except ValueError:
+        return False
+    return (parts.scheme.lower() == "http" and not parts.username and not parts.password
+            and "http://" + parts.netloc.lower() == here)
 
 
 def choose_token(token: str | None = None) -> str:
