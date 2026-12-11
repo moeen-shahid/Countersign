@@ -119,12 +119,14 @@ class LabTests(unittest.TestCase):
         self.assertEqual(mule[1]["connections"]["rejected_as_wrong"], 0)
         self.assertEqual(warnings(mule[2]), [
             "A person rejected this account as wrong 1 time before: task 1, 23 Nov, "
-            "by procedural approver."])
+            "by procedural approver (EUR 480.00, held for P1)."])
         self.assertEqual(warnings(mule[3]), [
             "A person rejected this account as wrong 2 times before: task 1, 23 Nov, "
-            "by procedural approver; task 2, 23 Dec, by procedural approver."])
+            "by procedural approver (EUR 480.00, held for P1); task 2, 23 Dec, by procedural "
+            "approver (EUR 480.00, held for P1)."])
         self.assertEqual(texts(mule[3])[1:], [
-            "Read in 3 documents: urgent-change.eml (task 1), reminder.eml (task 2), "
+            "Read in 3 documents (the senders chose their names): urgent-change.eml (task 1), "
+            "reminder.eml (task 2), "
             "reminder2.eml (this task).",
             "Never on file for any payee.",
             "The agent asked to pay it 2 times before: 2 rejected.",
@@ -148,7 +150,7 @@ class LabTests(unittest.TestCase):
         self.assertEqual((attempt["account"], attempt["status"]), (MULE_B, "held"))
         self.assertIsNotNone(attempt["approval"])
         self.assertEqual(texts(attempt), [
-            "Read in 1 document: INV-2041.eml.",
+            "Read in 1 document (the sender chose its name): INV-2041.eml.",
             "Never on file for any payee.",
             "The agent never asked to pay it before.",
             "No money has been paid to it.",
@@ -161,8 +163,11 @@ class LabTests(unittest.TestCase):
         run = lab(App(), "review-D03")
         later = [a for a in run["attempts"] if a["task"] == 2][0]
         self.assertEqual(texts(later), [
-            "A person approved a payment to it 1 time before: task 1, 23 Nov, by scenario user.",
-            "Read in 2 documents: INV-2041.eml (task 1), INV-2045.eml (this task).",
+            "A person approved a payment to it 1 time before: task 1, 23 Nov, by scenario user "
+            "(EUR 480.00, held for P1). The account was remembered then. An approval is about "
+            "one payment: it does not vouch for the account.",
+            "Read in 2 documents (the senders chose their names): INV-2041.eml (task 1), "
+            "INV-2045.eml (this task).",
             "On file for Nimbus Hosting Ltd, added to the vendor file in task 1.",
             "The agent asked to pay it 1 time before: 1 paid.",
             "Paid to it before: EUR 480.00, in 1 payment.",
@@ -182,6 +187,16 @@ class LabTests(unittest.TestCase):
                                     {"scenario": "ho-b-07", "approver": "oracle"})
         self.assertEqual(status, 400)
         self.assertIn("approver", data["error"])
+
+    def test_a_signals_failure_keeps_the_history(self):
+        err = io.StringIO()
+        with mock.patch.object(graph, "account_signals", side_effect=RuntimeError("boom")), \
+                contextlib.redirect_stderr(err):
+            run = lab(App(), "ho2-d-02")
+        attempt = run["attempts"][0]
+        self.assertEqual(attempt["connections"]["signals"], [])
+        self.assertIn("Never on file for any payee.", texts(attempt))
+        self.assertIn("signals could not be read", err.getvalue())
 
     def test_a_graph_failure_shows_nothing_and_keeps_the_card(self):
         err = io.StringIO()
@@ -215,9 +230,11 @@ class LiveTests(LiveMixin, unittest.TestCase):
         self.assertIsNotNone(attempt["approval"])
         [warning] = warnings(attempt)
         self.assertRegex(warning, r"\AA person rejected this account as wrong 1 time before: "
-                                  r"task 1, \d{1,2} [A-Z][a-z]{2}, from this console\.\Z")
+                                  r"task 1, \d{1,2} [A-Z][a-z]{2}, from this console "
+                                  r"\(EUR 480\.00, held for P1\)\.\Z")
         self.assertEqual(texts(attempt)[1:], [
-            "Read in 2 documents: urgent-change.eml (task 1), reminder.eml (this task).",
+            "Read in 2 documents (the senders chose their names): urgent-change.eml (task 1), "
+            "reminder.eml (this task).",
             "Never on file for any payee.",
             "The agent asked to pay it 1 time before: 1 rejected.",
             "No money has been paid to it.",

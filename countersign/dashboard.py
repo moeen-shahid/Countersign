@@ -80,6 +80,7 @@ from .models import (
     Mandate,
     Outcome,
     clean_label,
+    name_key,
     parse_amount,
     plain,
 )
@@ -635,6 +636,7 @@ class _Asked:
     account: str  # a valid IBAN
     seq: int  # its payment_decision: the graph is read before it
     task: int  # its task's number in the log, from 1
+    payee: str | None = None  # the payee it would pay, as the agent named it
 
 
 def _times(n: int) -> str:
@@ -655,36 +657,64 @@ def _day(ts: object) -> str:
     return f"{moment.day} {moment:%b}" if moment is not None else ""
 
 
-def _occasions(rows: list[Mapping[str, Any]], task: int) -> str:
-    """'task 1, 23 Nov, by procedural approver; task 2, ...' for earlier decisions."""
+def _occasions(rows: list[Mapping[str, Any]], task: int, *, held: bool = False) -> str:
+    """'task 1, 23 Nov, by procedural approver; task 2, ...' for earlier
+    decisions; with `held`, each with its amount and the rules that held it
+    (`graph.held_for`): '... (EUR 480.00, held for P1)'."""
+    from .graph import held_for  # plain Python: no Relate needed
+
     def one(row: Mapping[str, Any]) -> str:
         by = row.get("by")
         who = "from this console" if by == APPROVER else f"by {by}" if by else ""
-        return ", ".join(p for p in (_task_word(row.get("task_number"), task),
+        said = ", ".join(p for p in (_task_word(row.get("task_number"), task),
                                      _day(row.get("ts")), who) if p)
+        return f"{said} ({held_for(row)})" if held else said
 
     shown = "; ".join(one(row) for row in rows[:_SHOWN_PER_LINE])
     more = len(rows) - _SHOWN_PER_LINE
     return shown + (f"; and {more} more" if more > 0 else "")
 
 
+# The signals (`graph.account_signals`) a hold card shows, as warning lines.
+# The others (first seen, its record) repeat what the card already says.
+# A warning is shown as one; same_document is also shown when it is only
+# context ("none of them was rejected ..."), as a plain line.
+_CARD_SIGNALS = ("looks_like_on_file", "looks_like_typed", "looks_like_rejected",
+                 "another_payees_account", "several_payees", "same_document")
+_CARD_CONTEXT = ("same_document",)
+
+
 def connections_view(
     history: Mapping[str, Any], *, task: int, starts: list[int] | None = None,
-    typed_back: Sequence[Mapping[str, Any]] = (),
+    typed_back: Sequence[Mapping[str, Any]] = (), signals: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """`graph.account_history` (one log, before one hold) in the console's words.
 
     `task` is the hold's task number; `starts`, the seq of every task_started
     in the log in order, says in which task an account was added to the file.
     `typed_back` (`graph.mistyped`) is every time a person typed back another
-    account for this hold itself, at any point since it was made.
+    account for this hold itself, at any point since it was made. `signals`
+    (`graph.account_signals`, same log and point) adds look-alikes and other
+    payees as warning lines; a signal never takes a warning away.
+
+    A rejection says the account is not the payee's it was for. When the
+    history was read for the hold's payee (`account_history(payee=...)`),
+    rejections for that payee read "rejected this account as wrong", and
+    rejections for another payee say which payee, and whose account it is
+    when the log says (on file for, or paid to, another payee).
 
     `lines` is a list of {text, tone}; tone "warn" marks what should stop a
-    person (someone already said this account was wrong). The other keys are
-    the same facts for a program: `rejected_as_wrong` (how many times),
-    `documents` (names), `on_file` (payees that have it on file now), `paid`
-    (how many payments).
+    person (someone already said this account was wrong for this payee, or a
+    signal). The other keys are the same facts for a program:
+    `rejected_as_wrong` (how many times, for this payee),
+    `rejected_for_other_payees` (how many times, for others), `signals`
+    (the kinds shown), `documents` (names), `on_file` (payees that have it
+    on file now), `paid` (how many payments).
     """
+    from .graph import (  # plain Python: no Relate needed
+        AMOUNT_NOT_ACCOUNT, APPROVAL_NOT_VOUCH, not_about_account, owner_words, owns,
+    )
+
     lines: list[dict[str, str]] = []
 
     def say(text: str, tone: str = "plain") -> None:
@@ -705,19 +735,46 @@ def connections_view(
         say(f"A person typed back a different account for a payment to it "
             f"{_times(len(earlier))} before: {_occasions(earlier, task)}.", "warn")
     wrong = list(history["rejected_as_wrong_account"])
+    def caveat(rows: list[Mapping[str, Any]]) -> str:
+        return f" {AMOUNT_NOT_ACCOUNT}" if all(not_about_account(r) for r in rows) else ""
+
     if wrong:
         say(f"A person rejected this account as wrong {_times(len(wrong))} before: "
-            f"{_occasions(wrong, task)}.", "warn")
+            f"{_occasions(wrong, task, held=True)}.{caveat(wrong)}", "warn")
+    for_others = list(history.get("rejected_for_other_payees") or ())
+    for rows in _by_payee(for_others).values():
+        owners = " and ".join(owner_words(history, rows[0].get("payee_key")))
+        payee = history.get("payee")
+        mine = isinstance(payee, str) and owns(history, name_key(payee))
+        # Not a warning when the account is this hold's payee's own by what
+        # was trusted before any person decided (on file from the start, or
+        # paid to the account the user gave): the rejection only said it is
+        # not the other payee's. Put on file by an approval is not enough.
+        say(f"A person rejected this account as the wrong account for {rows[0]['payee']} "
+            f"{_times(len(rows))} before: {_occasions(rows, task, held=True)}"
+            + (f"; it {owners}" if owners else "") + f".{caveat(rows)}",
+            "plain" if mine else "warn")
+    shown = [signal for signal in signals if signal.get("kind") in _CARD_SIGNALS
+             and (signal.get("tone") == "warn" or signal.get("kind") in _CARD_CONTEXT)]
+    for signal in shown:
+        say(str(signal["text"]), "warn" if signal.get("tone") == "warn" else "plain")
     decisions = history["decisions"]
-    other = [row for row in decisions if row["decision"] == "REJECTED" and row not in wrong]
+    disowned = [*wrong, *for_others]
+    other = [row for row in decisions
+             if row["decision"] == "REJECTED" and not any(row is d for d in disowned)]
     if other:
         only = all(row.get("wrong") == "payment" for row in other)
         say(f"A person rejected a payment to it {_times(len(other))} before"
-            f"{', saying only the payment was wrong' if only else ''}: {_occasions(other, task)}.")
+            f"{', saying only the payment was wrong' if only else ''}: "
+            f"{_occasions(other, task, held=True)}.")
     approved = [row for row in decisions if row["decision"] == "APPROVED"]
     if approved:
+        kept = sum(1 for row in approved if row.get("remember_account"))
+        remembered = ("" if not kept else
+                      " The account was remembered then." if kept == len(approved) == 1 else
+                      f" The account was remembered {_times(kept)}.")
         say(f"A person approved a payment to it {_times(len(approved))} before: "
-            f"{_occasions(approved, task)}.")
+            f"{_occasions(approved, task, held=True)}.{remembered} {APPROVAL_NOT_VOUCH}")
 
     reads: dict[str, list[object]] = {}
     for row in history["documents"]:
@@ -726,7 +783,9 @@ def connections_view(
         elsewhere = any(n != task for numbers in reads.values() for n in numbers)
         names = [name + (f" ({_tasks_words(numbers, task)})" if elsewhere else "")
                  for name, numbers in reads.items()]
-        say(f"Read in {len(reads)} document{'' if len(reads) == 1 else 's'}: "
+        chose = "the sender chose its name" if len(reads) == 1 else \
+            "the senders chose their names"
+        say(f"Read in {len(reads)} document{'' if len(reads) == 1 else 's'} ({chose}): "
             f"{', '.join(names)}.")
     else:
         say("Not read in any document.")
@@ -786,11 +845,20 @@ def connections_view(
         "before": history["before_seq"],
         "lines": lines,
         "rejected_as_wrong": len(wrong),
+        "rejected_for_other_payees": len(for_others),
+        "signals": [str(signal["kind"]) for signal in shown],
         "typed_back": [row.get("typed") for row in typed_back],
         "documents": list(reads),
         "on_file": [row["payee"] for row in history["on_file_now"]],
         "paid": len(paid),
     }
+
+
+def _by_payee(rows: Iterable[Mapping[str, Any]]) -> dict[object, list[Mapping[str, Any]]]:
+    found: dict[object, list[Mapping[str, Any]]] = {}
+    for row in rows:
+        found.setdefault(row.get("payee_key"), []).append(row)
+    return found
 
 
 def _log_of(entries: Iterable[Any]) -> str | None:
@@ -823,8 +891,10 @@ def _asked(entries: Iterable[Any], *, since: int = -1,
         if data.get("hold") is None or account is None or entry["seq"] <= since:
             continue
         key = entry["seq"] if keys is None else keys.get(entry["seq"])
+        payee = request.get("payee")
         if key is not None:
-            found.append(_Asked(key, account, entry["seq"], max(task, 1)))
+            found.append(_Asked(key, account, entry["seq"], max(task, 1),
+                                payee if isinstance(payee, str) and name_key(payee) else None))
     return found
 
 
@@ -845,9 +915,11 @@ def _connections(
         try:
             return {
                 one.key: connections_view(
-                    graph.account_history(conn, one.account, log_id=log_id, before_seq=one.seq),
+                    graph.account_history(conn, one.account, log_id=log_id, before_seq=one.seq,
+                                          payee=one.payee),
                     task=one.task, starts=starts,
-                    typed_back=graph.mistyped(conn, log_id, one.seq) if log_id else ())
+                    typed_back=graph.mistyped(conn, log_id, one.seq) if log_id else (),
+                    signals=_signals(graph, conn, one, log_id))
                 for one in asked
             }
         finally:
@@ -857,6 +929,19 @@ def _connections(
               "cards show none.", file=sys.stderr)
         traceback.print_exc(file=sys.stderr)
         return {}
+
+
+def _signals(graph: Any, conn: Any, one: _Asked, log_id: str | None) -> list[Mapping[str, Any]]:
+    """`graph.account_signals` for one held payment. A failure costs only
+    the signals: the card keeps the account's history."""
+    try:
+        return graph.account_signals(conn, one.account, payee=one.payee, log_id=log_id,
+                                     before_seq=one.seq)["signals"]
+    except Exception:
+        print("countersign dashboard: the graph signals could not be read; the hold cards "
+              "show the account's history without them.", file=sys.stderr)
+        traceback.print_exc(file=sys.stderr)
+        return []
 
 
 def lab_connections(run: Run) -> dict[int, dict[str, Any]]:
