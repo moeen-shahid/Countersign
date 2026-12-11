@@ -19,6 +19,7 @@ receipts.jsonl
 *.graph.rl
 *.building.rl
 countersign-demo/
+countersign-mule-returns/
 
 # Relate serve writes <store>.auth-token when it makes up a credential
 *.auth-token

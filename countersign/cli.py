@@ -27,6 +27,7 @@ COMMAND_MODULES = (
     "benchmark",
     "dashboard",
     "quickstart",
+    "stories",
     "console",
     "mcp",
     "agent",

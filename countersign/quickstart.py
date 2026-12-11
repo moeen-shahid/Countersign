@@ -45,6 +45,7 @@ from .console import confirm, default_name, describe_confirmation, is_terminal, 
 from .drafting import draft_mandate
 from .scenarios import BY_ID
 from .simulation import scenario_mandate, scenario_vendors
+from .stories import STORIES
 from .store import Store, StoreError
 
 DEFAULT_DIR = "countersign-demo"
@@ -181,7 +182,11 @@ def _serve(port: int, db: str) -> int:
 
 
 def _command(args: argparse.Namespace) -> int:
-    scenario = BY_ID.get(args.scenario)
+    if args.story is not None:
+        from .stories import run_command
+
+        return run_command(args)
+    scenario = BY_ID.get(DEFAULT_SCENARIO if args.scenario is None else args.scenario)
     if scenario is None:
         return _fail(f"there is no scenario {show(args.scenario, 40)}. "
                      f"Scenarios: {', '.join(sorted(one_task_ids()))}.")
@@ -190,7 +195,7 @@ def _command(args: argparse.Namespace) -> int:
         return _fail(refused)
     if not args.yes and not is_terminal():
         return _fail("signing the demo mandate needs a person at a terminal (or pass --yes).")
-    root = os.path.abspath(args.dir)
+    root = os.path.abspath(DEFAULT_DIR if args.dir is None else args.dir)
     db = os.path.join(root, DB_NAME)
     inbox = os.path.join(root, "inbox")
     receipts = os.path.join(root, "receipts.jsonl")
@@ -268,10 +273,16 @@ def add_cli(subparsers: Any) -> None:
             "connect an agent, and start the web console."
         ),
     )
-    parser.add_argument("--dir", metavar="DIR", default=DEFAULT_DIR,
-                        help=f"where to create it (default ./{DEFAULT_DIR})")
-    parser.add_argument("--scenario", metavar="ID", default=DEFAULT_SCENARIO,
-                        help=f"whose documents and mandate to use (default {DEFAULT_SCENARIO})")
+    parser.add_argument("--dir", metavar="DIR",
+                        help=f"where to create it (default ./{DEFAULT_DIR}, or "
+                             "./countersign-NAME for a story)")
+    which = parser.add_mutually_exclusive_group()
+    which.add_argument("--scenario", metavar="ID",
+                       help=f"whose documents and mandate to use (default {DEFAULT_SCENARIO})")
+    which.add_argument("--story", metavar="NAME", choices=sorted(STORIES),
+                       help="instead of one scenario, write a scripted story of several tasks "
+                            "into a live database (see countersign story): "
+                            + ", ".join(sorted(STORIES)))
     parser.add_argument("--port", type=int, default=DEFAULT_PORT,
                         help=f"port for the web console (default {DEFAULT_PORT})")
     parser.add_argument("--no-serve", action="store_true",
