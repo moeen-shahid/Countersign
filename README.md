@@ -89,8 +89,8 @@ The gain is small, and we report it as it is. Within one log the graph helps onl
 You need Python 3.10 or newer and git. The graph needs relate-db 1.6; the `graph` extra pins it below 1.7, because the committed store was written by 1.6.0.
 
 ```bash
-git clone https://github.com/moeen-shahid/countersign.git
-cd countersign
+git clone https://github.com/moeen-shahid/Countersign.git
+cd Countersign
 python3 -m venv .venv
 . .venv/bin/activate                     # on Windows: .venv\Scripts\activate
 pip install relate-db                    # or: pip install -e '.[graph]'

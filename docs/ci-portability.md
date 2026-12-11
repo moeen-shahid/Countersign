@@ -594,7 +594,7 @@ the registry and can call `.js` `text/plain`.
   macOS (x86_64 and arm64) and Windows (x86_64), not for Alpine (musllinux) or
   Windows on ARM. The core runs anywhere Python 3.10 does.
 * A CI badge, once the workflow has run on GitHub:
-  `![CI](https://github.com/moeen-shahid/countersign/actions/workflows/ci.yml/badge.svg)`.
+  `![CI](https://github.com/moeen-shahid/Countersign/actions/workflows/ci.yml/badge.svg)`.
 
 ## Limits
 
