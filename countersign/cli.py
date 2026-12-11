@@ -35,6 +35,7 @@ COMMAND_MODULES = (
     "fuzz",
     "graph",
     "auditor",
+    "tour",
 )
 
 
