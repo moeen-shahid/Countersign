@@ -739,8 +739,10 @@ def suspicious_accounts(conn: Any, arguments: Mapping[str, Any]) -> dict[str, An
         rows.append(entry)
     return {
         "accounts": rows,
-        "note": ("rejected_as_wrong_account counts rejections for every payee. A rejection says "
-                 "the account is not that payee's; see rejected_for for which payee each was."),
+        "note": ("A rejection says the account is not that payee's. rejected_as_wrong_account "
+                 "counts only rejections of an account no other payee owns (on file for it, or "
+                 "paid under its name to the account the user gave); rejected_another_payees "
+                 "counts the rest. See rejected_for for which payee each was."),
     }
 
 

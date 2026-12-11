@@ -377,7 +377,8 @@ class LabTests(ServerCase):
         near = self.console.ok("neighbourhood", source="lab", node="Account:" + fmt_iban(MULE))
         self.assertEqual(near["focus"], "Account:" + MULE)
         kinds = {n["type"] for n in near["nodes"]}
-        self.assertEqual(kinds, {"Account", "Payment", "Document"})
+        # Payee: the account was rejected as not Nimbus's (DISOWNED).
+        self.assertEqual(kinds, {"Account", "Payment", "Document", "Payee"})
         self.assertIsNone(near["notice"])
         self.assertEqual(near["shown"], near["total"])
         two = self.console.ok("neighbourhood", source="lab", node="Account:" + MULE, hops=2)

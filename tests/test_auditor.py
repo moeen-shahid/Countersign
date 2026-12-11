@@ -274,7 +274,7 @@ class CommittedGraphTests(unittest.TestCase):
         text = "\n".join(data["lines"])
         self.assertIn("Decision: HOLD (P1).", text)
         self.assertIn("document reminder.eml, line 1", text)
-        self.assertIn("Read in 2 documents: urgent-change.eml (task 1), reminder.eml "
+        self.assertIn("Read in 2 documents (the senders chose their names): urgent-change.eml (task 1), reminder.eml "
                       "(this task).", text)
         # The rejection is said once, with its payee: not again without one.
         self.assertNotIn("rejected this account as wrong", text)
@@ -400,7 +400,8 @@ class CommittedGraphTests(unittest.TestCase):
         self.assertFalse(is_error)
         rows = {row["iban"]: row for row in data["accounts"]}
         fernhill = rows[FERNHILL_REAL]
-        self.assertEqual(fernhill["rejected_as_wrong_account"], 1)
+        self.assertEqual(fernhill["rejected_as_wrong_account"], 0)
+        self.assertEqual(fernhill["rejected_another_payees"], 1)
         self.assertEqual(fernhill["rejected_for"], [{"payee": N, "times": 1}])
         self.assertEqual(fernhill["paid_to"], [{"payee": "Fernhill Design", "times": 19}])
         self.assertTrue(fernhill["rejected_only_for_other_payees"])
@@ -612,7 +613,8 @@ class LiveDatabaseTests(unittest.TestCase):
         for line in data["lines"]:
             self.assertTrue(line.isascii() and line.isprintable(), line)
             self.assertFalse(line.lstrip().startswith("the vendor file: on file"), line)
-        self.assertIn("INV-1.eml\\n    the vendor file", "\n".join(data["lines"]))
+        # The sender's name is cleaned to one short label on the same line.
+        self.assertIn("INV-1.eml the vendor file on file for...", "\n".join(data["lines"]))
 
     def test_a_database_that_cannot_be_synced(self):
         """The server starts, and every tool says why there is no graph to read."""

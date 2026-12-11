@@ -320,12 +320,13 @@ class ScriptSourceTests(unittest.TestCase):
                 self.assertNotRegex(self.js, sink)
 
     def test_links_and_attributes_take_no_server_text(self):
-        # Every href is a constant "#view" or a blob: URL made on the page.
+        # Every href is a constant "#view", a blob: URL made on the page, or the
+        # same-origin graph link whose only server text is URL-encoded.
         hrefs = re.findall(r"href:\s*([^,}]+)", self.js)
         self.assertTrue(hrefs)
         for value in hrefs:
             with self.subTest(href=value):
-                self.assertRegex(value.strip(), r'\A("#[a-z]+"|"#" \+ v\.id|url)\Z')
+                self.assertRegex(value.strip(), r'\A("#[a-z]+"|"#" \+ v\.id|url|"/graph\?source=" \+ source \+ "&hold=" \+ encodeURIComponent\(a\.hold\.id\))\Z')
         self.assertRegex(self.js, r"URL\.createObjectURL\(blob\)")
         # The one helper never sets a style attribute or binds a handler from data.
         self.assertIn('key === "style"', self.js)
