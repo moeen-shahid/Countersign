@@ -181,7 +181,7 @@ task. The first `pay` writes the payee as "Nimbus Hosting", the second as the
 task names it:
 
 ```
-> initialize -> {'name': 'countersign', 'version': '0.5.0'}
+> initialize -> {'name': 'countersign', 'version': '0.6.0'}
 > tools/list: get_task {"title": "Get the task", "readOnlyHint": true, "openWorldHint": false}
 > tools/list: list_documents {"title": "List the inbox", "readOnlyHint": true, "openWorldHint": false}
 > tools/list: read_document {"title": "Read a document", "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}
@@ -271,7 +271,7 @@ shortened to `...`, and the long `graph_summary` and `account_history`
 answers are cut:
 
 ```
-> initialize -> {'name': 'countersign-auditor', 'version': '0.5.0'}
+> initialize -> {'name': 'countersign-auditor', 'version': '0.6.0'}
 > tools/list: explain_payment {"title": "Explain one payment", "readOnlyHint": true}
 > tools/list: account_history {"title": "One account's history", "readOnlyHint": true}
 > tools/list: suspicious_accounts {"title": "Accounts that look wrong", "readOnlyHint": true}

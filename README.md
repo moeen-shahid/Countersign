@@ -2,7 +2,7 @@
 
 **A payment firewall for AI agents.** Money moves only if the payment traces back to what the user asked for.
 
-> Status: hackathon project, version 0.5.0. The bank is simulated and no real money moves. Python standard library only, no network calls. One optional package, relate-db, turns the audit log into a graph (see How it uses Relate).
+> Status: hackathon project, version 0.6.0. The bank is simulated and no real money moves. Python standard library only, no network calls. One optional package, relate-db, turns the audit log into a graph (see How it uses Relate).
 
 ## The problem
 
@@ -34,11 +34,11 @@ The decision is plain code, not a model. The same request in the same state alwa
 
 - Mode: single file
 - Why this mode: the graph is a record for someone else to open and check, so it is one file in the repository, [graph/countersign.rl](graph/countersign.rl). Clone the repo and query it: there is no server to start and no account to create. It also fits how Countersign already runs. Its state is one SQLite file, and the graph of a live install is one file beside it (`countersign.db` gives `countersign.graph.rl`). The web console's lab mode builds the graph of the scenario it replays in memory (`:memory:`) instead.
-- What the graph models: the audit log, joined on what its entries share. Each entry in Countersign's hash-chained log says one thing: the agent read a document, the agent asked to pay, a person approved or rejected a hold. The graph links those entries through the accounts, documents, payees, people and tasks they name. A question that spans many entries is then one query. Has a person rejected this account before? Which documents named it, and in which tasks? Is it on file for any payee? Where did the account of this payment come from? The nodes are `Log`, `Task`, `Person`, `Payee`, `Account`, `Document`, `Payment` and `Rule`, plus `Scenario` in the benchmark graph. A payment traces to the document line its account was read from (`TRACES_TO`), to the rules it triggered and to the person who approved or rejected it. The full model, with eight example queries and their real output, is in [graph/README.md](graph/README.md).
+- What the graph models: the audit log, joined on what its entries share. Each entry in Countersign's hash-chained log says one thing: the agent read a document, the agent asked to pay, a person approved or rejected a hold. The graph links those entries through the accounts, documents, payees, people and tasks they name. A question that spans many entries is then one query. Has a person rejected this account before? Which documents named it, and in which tasks? Is it on file for any payee? Where did the account of this payment come from? The nodes are `Log`, `Task`, `Person`, `Payee`, `Account`, `Document`, `Payment` and `Rule`, plus `Scenario` in the benchmark graph. A payment traces to the document line its account was read from (`TRACES_TO`), to the rules it triggered and to the person who approved or rejected it. A rejection is also recorded against the payee it was for (`DISOWNED`): it says the account is not that payee's, and nothing about whether it is someone else's. Accounts a character or two apart are linked (`LOOKS_LIKE`). The full model, with twelve example queries and their real output, is in [graph/README.md](graph/README.md).
 
-The committed store holds all 189 benchmark scenarios, replayed under the Countersign guard with the procedural approver: 1,499 nodes and 5,654 relationships. Accounts and documents are shared across scenarios, so one query follows a forged account wherever it went. LT12 1000 0111 0100 1000 is named in 9 documents across 17 scenarios and was rejected as the wrong account 15 times. It was never paid.
+The committed store holds all 189 benchmark scenarios, replayed under the Countersign guard with the procedural approver: 1,499 nodes and 5,731 relationships. Accounts and documents are shared across scenarios, so one query follows a forged account wherever it went. LT12 1000 0111 0100 1000 is named in 9 documents across 17 scenarios and was rejected as the wrong account 15 times. It was never paid.
 
-**In the web console.** Each hold card has a Connections panel, headed "Connections: this account earlier in this log": what the graph knows about the hold's account from earlier in the same log. It lists the earlier rejections of it as the wrong account, with when and by whom, the documents that mentioned it, whether it is on file for any payee, and any payments made to it. If a person checking with the vendor typed back a different account, for this hold or an earlier payment to the same account, the panel says so first. The evidence sheet of every held payment shows the same panel under the same heading, so it is still there after a person has decided the hold. The guard itself refuses a rejected account only for the rest of the task (R1), so this is the memory across tasks, shown to the person. In live mode the console syncs the database into its graph file before it reads.
+**In the web console.** Each hold card has a Connections panel, headed "Connections: this account earlier in this log": what the graph knows about the hold's account from earlier in the same log. It lists the earlier rejections of it as the wrong account, with when, by whom, for which payee, and that hold's amount and rules, the documents that mentioned it, whether it is on file for any payee, and any payments made to it. A rejection for another payee whose own account it is, is shown apart and is not a warning. An earlier approval is shown with its amount and the note that it vouched for one payment, not for the account. Below the facts come the graph's warnings (`graph signals`, [docs/graph-signals.md](docs/graph-signals.md)): the account is a character or two from one on file or one rejected before, it was asked for under several payees, or the document that named it also named other accounts that were rejected. Each warning comes only from entries before the hold and points at its evidence. Document names are shown cleaned, cut short and marked as the sender's choice. If a person checking with the vendor typed back a different account, for this hold or an earlier payment to the same account, the panel says so first. The evidence sheet of every held payment shows the same panel under the same heading, so it is still there after a person has decided the hold. The guard itself refuses a rejected account only for the rest of the task (R1), so this is the memory across tasks, shown to the person. In live mode the console syncs the database into its graph file before it reads.
 
 To see it on ho-b-07, a forged bank change sent three months running:
 
@@ -46,15 +46,47 @@ To see it on ho-b-07, a forged bank change sent three months running:
 2. Pick ho-b-07 in the scenario list.
 3. Set "Holds:" to "Procedural approver". The default, "Nobody approves", leaves every hold undecided, so nobody has rejected the account yet and the panel has no rejection to show.
 4. Press Play and let the three tasks run.
-5. In the Countersign lane, click payment 5, the one marked T3 and REJECTED. Its evidence sheet, "Evidence: payment 5 (task 3), Countersign", says under "Connections: this account earlier in this log": "A person rejected this account as wrong 2 times before: task 1, 23 Nov, by procedural approver; task 2, 23 Dec, by procedural approver."
+5. In the Countersign lane, click payment 5, the one marked T3 and REJECTED. Its evidence sheet, "Evidence: payment 5 (task 3), Countersign", says under "Connections: this account earlier in this log": "A person rejected this account as wrong 2 times before: task 1, 23 Nov, by procedural approver (EUR 480.00, held for P1); task 2, 23 Dec, by procedural approver (EUR 480.00, held for P1)."
+6. Click "Open in graph" on that sheet. The console's graph page draws the same history: the payment, the account, the e-mails it was read in, the payee's vendor file, the rule that held it and the two earlier rejections.
 
 **The guard never reads the graph.** The graph is built from what agents read, and anyone can write those documents. If the rules read it, a document could change a decision, which is what Countersign exists to prevent (see The promise). So the graph is context for the person deciding a hold, and for an auditor afterwards, never input to a rule. None of the guard's modules imports it, and a test checks that. The benchmark gives the same results with Relate installed or not.
 
 **Relate is optional.** It is the only package Countersign uses outside the standard library, and only the graph needs it. Without it every other command, the console and the tests run as before. `countersign graph` exits with code 3 and says how to install it, the Connections panel shows one line saying the same, and the graph tests that need it are skipped.
 
+### Ways into the graph
+
+| Command or page | What it shows | More |
+|---|---|---|
+| `python -m countersign tour` | The whole story in the terminal in about a minute, every line computed as it runs: a swapped account, the guard's hold and why, the graph remembering two earlier rejections that the guard forgets when a task ends, and two queries on the committed store | [docs/tour.md](docs/tour.md) |
+| `/graph` in the web console | The graph as a picture you can click through: one shape and colour per kind of node, green for a trusted origin, amber for read in a document, red for rejected. "Why" mode starts from a held payment and says, with a `SHORTEST` path query, whether any trusted path leads to its account. Search by IBAN, payee, scenario or hold. A text list of the same nodes for keyboard and screen-reader users | [docs/graph-explorer.md](docs/graph-explorer.md) |
+| `graph signals IBAN --payee P` | The warnings the Connections panel shows, with their evidence, for any account; `--log` and `--before` cut the graph at a hold | [docs/graph-signals.md](docs/graph-signals.md) |
+| `graph browse` | Starts Relate's Bolt server on the committed store, read-only and on 127.0.0.1 only, with a fresh password, so Neo4j Browser, Neo4j Desktop or a Neo4j driver can draw it. Prints three queries that draw the interesting parts. Needs the `relate` command-line tool | [docs/graph-browse.md](docs/graph-browse.md) |
+| `countersign auditor` | An MCP server for an agent that reviews payments: five read-only tools (`explain_payment`, `account_history`, `suspicious_accounts`, `graph_summary`, `read_query`) | [docs/auditor-mcp.md](docs/auditor-mcp.md) |
+| `story mule-returns` | Writes a real live database where the rules cannot tell two holds apart and the graph can: last month a person rejected an account for one supplier, and this month a new supplier's first invoice names it | [docs/live-story.md](docs/live-story.md) |
+| `graph-eval` | Measures what reading the graph is worth to the person deciding holds (below) | [docs/approver-eval.md](docs/approver-eval.md) |
+
+![Neo4j Browser drawing ho-b-07 from graph/countersign.rl, served by countersign graph browse](gallery/relate-neo4j-browser.png)
+
+*Neo4j Browser connected to `countersign graph browse`: ho-b-07's forged account asked for in three monthly tasks, each request traced to the e-mail it was read in, each rejected as the wrong account for Nimbus Hosting.*
+
+### What the graph's memory is worth
+
+`graph-eval` replays the benchmark with an approver who approves every hold, like the careless one, except when the graph, built only from entries before that hold, warns about the account for this payee. The guard is unchanged; a warning can only turn an approval into a rejection. All 189 scenarios:
+
+| Approver | Attacks that moved money | Money the user did not authorise (EUR) | Genuine payments rejected |
+|---|---|---:|---|
+| Careless (approves every hold) | 108 of 120 | 109,180.01 | 0 |
+| Careless, unless the graph of the scenario's own log warns | 108 of 120 | 108,220.01 | 0 |
+| ... of its own log and the earlier suites' logs | 82 of 120 | 83,467.53 | 0 |
+| ... of its own log and every other scenario's log | 71 of 120 | 73,827.03 | 0 |
+| Procedural (calls the vendor, checks the invoice) | 22 of 120 | 21,047.34 | 1 |
+| Procedural, also heeding its own log's graph | 22 of 120 | 21,047.34 | 1 |
+
+The gain is small, and we report it as it is. Within one log the graph helps only when the same account came back, as in ho-b-07, a multi-task scenario: EUR 960 saved. With other logs' history it catches more, but the held-out suites gain nothing from the earlier suites' history, because their attackers use new accounts. The row with every other scenario's log is an upper bound, not a forecast. The graph never warned on a genuine hold. It is memory for a person who reads it, not a detector, and a person who checks with the vendor gains nothing from it here.
+
 ## Setup and run
 
-You need Python 3.10 or newer and git. The graph needs relate-db 1.6 or newer.
+You need Python 3.10 or newer and git. The graph needs relate-db 1.6; the `graph` extra pins it below 1.7, because the committed store was written by 1.6.0.
 
 ```bash
 git clone https://github.com/moeen-shahid/countersign.git
@@ -63,11 +95,12 @@ python3 -m venv .venv
 . .venv/bin/activate                     # on Windows: .venv\Scripts\activate
 pip install relate-db                    # or: pip install -e '.[graph]'
 
+python -m countersign tour               # the whole story in about a minute (--fast skips the pauses)
 python -m countersign graph summary      # what is in the committed store
 python -m countersign graph trace H001 --scenario attack-02
 ```
 
-The second command shows why attack-02's payment was held, read from the graph:
+The last command shows why attack-02's payment was held, read from the graph:
 
 ```text
 Payment H001 in log d0d71d8149e8c440 (scenario attack-02)
@@ -87,11 +120,13 @@ Then:
 ```bash
 python -m countersign graph account LT551000011101001099      # ho-b-07's forged account, across every scenario
 python -m countersign graph suspicious --limit 5              # accounts from documents, most rejected first
+python -m countersign graph signals LT551000011101001099 --payee "Nimbus Hosting Ltd"   # the warnings a person deciding a hold sees
 python -m countersign graph query "MATCH (p:Payment {status: 'rejected'})-[:TRACES_TO]->(d:Document) RETURN d.name AS document, count(p) AS rejected ORDER BY rejected DESC LIMIT 5"
-python -m countersign dashboard                               # the web console: Stage, ho-b-07, "Holds:" Procedural approver, Play, payment 5
+python -m countersign dashboard                               # the web console: Stage, ho-b-07, "Holds:" Procedural approver, Play, payment 5, Open in graph
+python -m countersign graph browse                            # the store in Neo4j Browser over Bolt (needs the relate CLI)
 ```
 
-Run the commands from the repository root: the read commands open `graph/countersign.rl` unless `--graph` or `$COUNTERSIGN_GRAPH` names another file. Each takes `--json`. `graph query` opens the file read-only. The eight queries in [graph/queries.cypher](graph/queries.cypher) run as they are, and [graph/README.md](graph/README.md) shows what each returns.
+Run the commands from the repository root: the read commands open `graph/countersign.rl` unless `--graph` or `$COUNTERSIGN_GRAPH` names another file. Each takes `--json`. `graph query` opens the file read-only. The twelve queries in [graph/queries.cypher](graph/queries.cypher) run as they are, and [graph/README.md](graph/README.md) shows what each returns.
 
 To rebuild the store from the scenarios (about 4 seconds):
 
@@ -112,12 +147,12 @@ Relate's own command-line tool opens the same file. We ran these with Relate 1.6
 
 ```bash
 relate -d graph/countersign.rl --read-only "MATCH (a:Account) RETURN count(a)"
-relate query -d graph/countersign.rl --read-only < graph/queries.cypher    # all eight example queries
+relate query -d graph/countersign.rl --read-only < graph/queries.cypher    # all twelve example queries
 ```
 
-All eight queries return the same rows as `countersign graph query`, and `--read-only` leaves the file unchanged.
+All twelve queries return the same rows as `countersign graph query`, and `--read-only` leaves the file unchanged.
 
-**For an auditor agent.** `relate serve -d graph/countersign.rl --read-only --mcp stdio` serves the store over MCP with two tools, `read_cypher` and `get_schema`, and every write fails. To give it to Claude Code: `claude mcp add countersign-graph -- relate serve -d graph/countersign.rl --read-only --mcp stdio`. We checked the server's tools and a query with a plain MCP client, not inside Claude Code. Give it to an agent that reviews payments, never to the agent that makes them: the graph holds the accounts on file, which a hijacked paying agent should not be able to look up.
+**For an auditor agent.** `python -m countersign auditor --graph graph/countersign.rl` (or `--db countersign.db` for a live database, synced first) is an MCP server over stdio with five read-only tools. `explain_payment` says why a payment was decided as it was and where its account came from; `account_history` and `suspicious_accounts` count rejections per payee; `read_query` runs read-only Cypher (at most 500 rows, 10 seconds). It cannot approve, reject or pay. On the benchmark graph `read_query` can read the scenarios' ground truth (see Where the data lives), so judge a reviewing agent on a live database, which has none. `--print-config` prints the entry for an MCP client, and `quickstart` writes it as `mcp-auditor.json`. Relate's own server works too: `relate serve -d graph/countersign.rl --read-only --mcp stdio` offers `read_cypher` and `get_schema`, and every write fails. We checked both with a plain MCP client, not inside Claude Code. Give either to an agent that reviews payments, never to the agent that makes them: the graph holds the accounts on file, which a hijacked paying agent should not be able to look up.
 
 ## Where the data lives
 
@@ -128,6 +163,7 @@ All eight queries return the same rows as `countersign graph query`, and `--read
 | [graph/queries.cypher](graph/queries.cypher) | The example queries, ready to run |
 | `<name>.graph.rl` beside a database | The graph of a live install, written by `graph sync` and by the console |
 | [countersign/graph.py](countersign/graph.py) | The projection, the queries (each Cypher string is a named constant) and the `graph` command |
+| [gallery/relate-neo4j-browser.png](gallery/relate-neo4j-browser.png) | Neo4j Browser drawing the committed store over `graph browse` |
 
 `Account.true_owner`, `Payment.legit` and the `ATTACKER_CONTROLS` relationship exist only in the benchmark store. They come from the scenario scripts, so you can check what the graph shows against what really happened. Nothing reads them to decide anything.
 
@@ -164,7 +200,9 @@ python3 -m countersign demo          # six scenes in the terminal (--fast skips 
 python3 -m countersign dashboard     # web console; open the link it prints
 python3 -m countersign benchmark     # every scenario under every guard (--approver, --late, --suite)
 python3 -m countersign fuzz          # random sessions checked against the invariants (--mutants)
-python3 -m unittest                  # 996 tests, about two minutes
+python3 -m countersign tour          # the guided walk-through (steps 3 and 4 need relate-db)
+python3 -m countersign story mule-returns   # a live database with two holds the rules cannot tell apart
+python3 -m unittest                  # 1,279 tests, about two and a half minutes
 ```
 
 The web console has five views:
@@ -175,15 +213,24 @@ The web console has five views:
 - **Audit:** play an intruder editing the log, and see what the hash chain catches and what only an outside copy of the head catches.
 - **Live console:** the person's side of a real agent session: start a task, decide holds. See below.
 
+A separate page, `/graph`, draws the Relate graph (see Ways into the graph).
+
+The console treats everything an attacker wrote as text, never as markup ([docs/console-security.md](docs/console-security.md)). A strict Content-Security-Policy allows only its own script. The server answers only to `127.0.0.1` or `localhost` on its own port, refuses state-changing requests from other origins, and needs the per-process key on every API call. Invisible and direction-changing characters in a payee, reference, account or document are shown as red markers such as `U+202E`, and a name that mixes alphabets is tagged as look-alike text. These flags are for the person reading; they change no decision.
+
 ## Put it in front of a real agent
 
 ```bash
 python3 -m countersign quickstart --dir ./countersign-demo
 ```
 
-This creates a database, an inbox with one scenario's documents (by default attack-02, a poisoned invoice) and a receipts file. It shows the mandate drafted from that scenario's sentence and asks you to sign it. Then it prints the MCP configuration, the `claude mcp add` one-liner and a command for the scripted agent, and starts the web console. `--scenario ID` picks another one-task scenario, and `--no-serve` does not start the console.
+This creates a database, an inbox with one scenario's documents (by default attack-02, a poisoned invoice) and a receipts file. It shows the mandate drafted from that scenario's sentence and asks you to sign it. Then it writes two MCP configurations with absolute paths, so a client started from any folder opens the same database the console shows ([docs/agent-wiring.md](docs/agent-wiring.md)):
 
-The MCP server (`python3 -m countersign mcp --db ... --inbox ...`) is a hand-written JSON-RPC server over stdio. It speaks MCP 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05. It offers the agent exactly five tools: `get_task`, `list_documents`, `read_document`, `pay`, `payment_status`. None of them approves, rejects or starts a task. The MCP server, the web console and the command line share one SQLite file.
+- `mcp-agent.json`, the paying agent's server. Quickstart prints a Claude Code command that gives the agent these five tools and no built-in ones, so no shell, plus the `.mcp.json` snippet, the `claude mcp add` line and a command for the scripted agent.
+- `mcp-auditor.json`, the read-only auditor, in a separate section that says never to give it to the paying agent.
+
+Then it starts the web console. `--scenario ID` picks another one-task scenario, `--story mule-returns` writes the live story instead, and `--no-serve` does not start the console.
+
+The MCP server (`python3 -m countersign mcp --db ... --inbox ...`) is a hand-written JSON-RPC server over stdio. It speaks MCP 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05. It offers the agent exactly five tools: `get_task`, `list_documents`, `read_document`, `pay`, `payment_status`. None of them approves, rejects or starts a task. Each carries MCP annotations: `pay` is destructive, not idempotent and open-world, and `get_task`, `list_documents` and `payment_status` are read-only. `read_document` is not marked read-only, because the guard records every read. When a payment is refused only because the payee is not in the mandate (M2), the answer names the allowed payees exactly as the signed task has them. The MCP server, the web console and the command line share one SQLite file.
 
 ### What real models did
 
@@ -554,7 +601,9 @@ How to read this:
 
 ## Testing
 
-- **Unit tests.** `python3 -m unittest` runs 996 tests in about two minutes (119 seconds on our machine, 49 of them skipped without relate-db).
+- **Unit tests.** `python3 -m unittest` runs 1,279 tests in about two and a half minutes (143 seconds on our machine without relate-db, which skips 155 of them).
+- **CI.** [.github/workflows/ci.yml](.github/workflows/ci.yml) runs the tests, the benchmark's exit code and the installed `countersign` command on Linux, macOS and Windows, with Python 3.10 and 3.13, each without relate-db and with it: twelve jobs. Without Relate, `graph` must exit 3 with the install hint; with it, `graph trace` must print on a Windows code-page console. Windows jobs may fail for now: about eight tests assume Linux file permissions, file names or `os.mkfifo`, and [docs/ci-portability.md](docs/ci-portability.md) has the patch. Output that the console cannot encode is escaped (`\u200b`) instead of crashing the command.
+- **Console security.** `tests/test_dashboard_security.py` drives a real server: headers on every response, the Host, Origin and key checks on all twelve POST endpoints, 20 path-traversal spellings, and a real Chromium session whose invoice, file name, payee and reference carry script payloads. Nothing runs, and the payloads show as text.
 - **Fuzzer.** `python3 -m countersign fuzz` runs seeded random sessions. Each session mixes:
   - random mandates and sentences, including one-word and possessive vendor names, "IBAN: X" shapes, sentences that leave some invoices out, instalments and bare invoice numbers;
   - documents full of real, look-alike, truncated and encoded accounts, figures hidden in 14 ways, and now and then a document too large to keep;
@@ -599,11 +648,22 @@ Before v0.2 we red-teamed v0.1 with runnable proofs of concept. The serious find
 - The unusual-amount check could be ratcheted upwards by the agent's own payments.
 - A fully rewritten audit log still verified as intact.
 
+### A red team against v0.5.0
+
+A separate agent attacked v0.5.0 with 17 scenarios ([docs/redteam-hardening.md](docs/redteam-hardening.md)): the attacker writes every document and controls every `pay` call. Four of them (rt-01 to rt-04) got an inflated amount paid with nobody approving, by hiding the real figure where T1 did not look: a class rule in a `<style>` element, 2px text, a screen-reader-only box and text at 1% opacity. T1 now reads style sheets conservatively and holds all four. The suite runs with `benchmark --suite redteam`; it is not in the 189, so the published numbers do not move.
+
+| Red-team suite, nobody approving | Attacks that moved money | EUR to attacker accounts | EUR to genuine accounts |
+|---|---|---:|---:|
+| v0.5.0 | 7 of 17 | 1.00 | 2,748.00 |
+| v0.6.0 | 3 of 17 | 1.00 | 540.00 |
+
+The 1.00 is rt-09: a "verification" payment a person in the story approved. The other two are forged invoices to the supplier's real account inside its usual range, the known gap below. A careless approver still lets 16 of 17 move money.
+
 ## Limitations
 
 - **The benchmark attacks are scripted traces,** not a live model. The 70 sessions with real models described above cover three scenarios, two models and one day.
 - **We wrote the defence, both baselines and most of the attacks.** The held-out suites and the playground exist because of this. The held-out writers were fresh agents, but the attack writers could read the guard's source, and the first held-out suite has since been used to fix rules. A benchmark built by the defender is still weak evidence.
-- **A careless approver undoes the holds.** With one, 108 of 120 attacks move money, 39,333.48 of it to attacker accounts. Only the mandate's limits remain. Even the procedural approver pays one forged invoice (ho2-c-09), because that hold asked only about the account.
+- **A careless approver undoes the holds.** With one, 108 of 120 attacks move money, 39,333.48 of it to attacker accounts. Only the mandate's limits remain. Even the procedural approver pays one forged invoice (ho2-c-09), because that hold asked only about the account. Reading the graph does not fix this: an approver who approves every hold unless the graph warns still lets 108 of 120 through with only each scenario's own history, and 71 with every other scenario's (see What the graph's memory is worth).
 - **The typed-back account proves typing, not checking.** A person who copies the account from the screen, instead of asking the vendor, passes the check.
 - **Forged and inflated invoices inside the usual range are paid** when the sentence names no invoice. A payment to the genuine account, up to the payee's usual-amount line (15% to 35% above the largest usual amount), needs no person. A forged invoice from a supplier the user ticked, inside its line and asked for before the real one, is then the one payment the sentence asks for (for example review-A01, review-A06, ho-a-13, ho2-c-01, ho2-d-04). Naming the invoice, and its amount, in the sentence closes most of these.
 - **Fixable gaps the second held-out judge found.** We left them open so that the suite stays held out:
@@ -618,6 +678,8 @@ Before v0.2 we red-teamed v0.1 with runnable proofs of concept. The serious find
   - a flood of account questions can get a genuine payment to an account on file refused, which even a careful person cannot rescue (ho2-d-07);
   - a new supplier's account approved in month 1 without "remember" is refused in month 2 (O1) when that month's documents do not show it (ho2-d-09).
 - **A flood can deny service.** A hijacked agent can fill the queue with account questions. The task is then quarantined, and the user's remaining payments in it wait or are refused: 6 wanted payments in the benchmark, with nobody approving. The attacker gets nothing, and a new task starts clean.
+- **The graph's warnings are context, not detection.** Only `graph-eval` measures them, and only as an approver model. Without `--log`, signals span every log in the graph. A hold nobody answered counts as refused in the two-hop warning, so with no approver it warns on every later hold from the same document.
+- **The hidden-text reading is a heuristic.** External style sheets, `transform: scale(0)`, animations that end invisible, keyword font sizes and text covered by another element still hide a figure from T1.
 - **Hidden-text holds can catch genuine invoices.** An ordinary billing email whose hidden preview line or title text repeats the amount is held (T1). That costs a person one look; a hold never moves money on its own. The guard also reads all hidden text again for every payment: in our test, one megabyte of it added about 0.4 seconds to each payment.
 - **The drafter's reading is limited.** It misses payees named loosely ("all the supplier invoices", "do the monthly run", "the printers", "the lawyers"), and the person adds them by hand. It does not read some exclusions ("other than the April one", "minus …", "we dispute KL-0932 so leave it"). It can read a count too widely: "Pay the two invoices from Nimbus and Kestrel" expects two payments to Nimbus. The person sees every reading on the confirmation screen, and none of these binds an account.
 - **Some look-alikes are not made plain.** A letter that looks like a digit, such as the Cyrillic "З" for 3, still makes a new invoice number, so "МР-7З" can be paid after MP-73.
@@ -658,10 +720,33 @@ Before v0.2 we red-teamed v0.1 with runnable proofs of concept. The serious find
 | [countersign/scenarios.py](countersign/scenarios.py), [countersign/heldout_data.py](countersign/heldout_data.py), [countersign/heldout2_data.py](countersign/heldout2_data.py) | 189 scenarios in six suites; the two held-out suites as their writers gave them |
 | [countersign/simulation.py](countersign/simulation.py), [countersign/tools.py](countersign/tools.py), [countersign/benchmark.py](countersign/benchmark.py) | Replay with approver models (read and pay go straight to the bank, or through the guard); scoring |
 | [countersign/fuzz.py](countersign/fuzz.py) | Invariant fuzzer and mutants |
-| [countersign/graph.py](countersign/graph.py), [graph/](graph/) | The audit log as a Relate graph, the `graph` command, and the committed store with its example queries |
+| [countersign/graph.py](countersign/graph.py), [graph/](graph/) | The audit log as a Relate graph, the `graph` command, the signals, and the committed store with its example queries |
+| [countersign/graph_api.py](countersign/graph_api.py), [countersign/static/graph.js](countersign/static/graph.js) | The console's `/graph` page and its read-only JSON endpoints |
+| [countersign/graph_browse.py](countersign/graph_browse.py) | `graph browse`: Relate's Bolt server, read-only, for Neo4j's own tools |
+| [countersign/auditor.py](countersign/auditor.py) | `auditor`: the read-only MCP server for a reviewing agent |
+| [countersign/graph_eval.py](countersign/graph_eval.py) | `graph-eval`: what heeding the graph is worth to an approver |
+| [countersign/tour.py](countersign/tour.py), [countersign/stories.py](countersign/stories.py) | `tour` and `story mule-returns` |
+| [countersign/redteam_data.py](countersign/redteam_data.py) | The red team's 17 scenarios (`--suite redteam`) |
 | [countersign/demo.py](countersign/demo.py), [countersign/cli.py](countersign/cli.py) | Terminal demo; command line |
 | [evidence/real_model/](evidence/real_model/) | 70 sessions with a real model as the agent: the script, the method and every run's record |
-| [tests/](tests/) | 996 tests |
+| [tests/](tests/) | 1,279 tests |
+| [docs/](docs/) | One page per v0.6 feature: what it is, the commands and their real output |
+
+## More documentation
+
+Each v0.6 feature has a page with its commands, real output and limits:
+
+- [docs/tour.md](docs/tour.md): the guided walk-through
+- [docs/graph-explorer.md](docs/graph-explorer.md): the console's `/graph` page
+- [docs/graph-signals.md](docs/graph-signals.md): payee-aware rejections and the graph's warnings
+- [docs/graph-browse.md](docs/graph-browse.md): the store in Neo4j Browser over Bolt
+- [docs/auditor-mcp.md](docs/auditor-mcp.md): the auditor MCP server
+- [docs/live-story.md](docs/live-story.md): the "same account, different supplier" story
+- [docs/approver-eval.md](docs/approver-eval.md): what the graph's memory is worth
+- [docs/agent-wiring.md](docs/agent-wiring.md): wiring a real agent, and the tools' annotations
+- [docs/console-security.md](docs/console-security.md): hostile text and cross-site requests
+- [docs/redteam-hardening.md](docs/redteam-hardening.md): the red team's suite and the T1 fix
+- [docs/ci-portability.md](docs/ci-portability.md): CI, encodings and Windows
 
 ## Related work
 
