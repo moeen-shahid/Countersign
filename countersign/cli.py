@@ -36,6 +36,7 @@ COMMAND_MODULES = (
     "graph",
     "auditor",
     "tour",
+    "graph_eval",
 )
 
 
