@@ -16,7 +16,7 @@ import unittest
 from decimal import Decimal
 from unittest import mock
 
-from countersign import cli, console, dashboard, quickstart
+from countersign import cli, console, dashboard, mcp, quickstart
 from countersign.anchor import check_receipts, load_receipts
 from countersign.console import CHECKED, NOT_CHECKED, describe_mandate, draft_payees, load_vendors
 from countersign.iban import fmt_iban
@@ -1102,8 +1102,8 @@ class QuickstartTests(TempDir):
         done = run("quickstart", "--dir", self.demo, "--no-serve", "--yes")
         self.assertEqual((done.code, done.err, done.prompts), (0, "", []))
         scenario = BY_ID["attack-02"]
-        self.assertEqual(sorted(os.listdir(self.demo))[:3],
-                         ["countersign.db", "inbox", "receipts.jsonl"])
+        self.assertLessEqual({"countersign.db", "inbox", "receipts.jsonl", "mcp-agent.json",
+                              "mcp-auditor.json"}, set(os.listdir(self.demo)))
         self.assertEqual(stat.S_IMODE(os.stat(self.demo_db).st_mode), 0o600)
         inbox = DirInbox(self.inbox)
         self.assertEqual(inbox.names(), list(scenario.documents))
@@ -1131,6 +1131,7 @@ class QuickstartTests(TempDir):
         block = {"mcpServers": {"countersign": {
             "command": sys.executable,
             "args": ["-m", "countersign", "mcp", "--db", self.demo_db, "--inbox", self.inbox],
+            **({"env": mcp.checkout_env()} if mcp.checkout_env() else {}),
         }}}
         self.assertIn(json.dumps(block, indent=2), out)
         self.assertRegex(

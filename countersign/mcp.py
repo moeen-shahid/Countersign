@@ -37,9 +37,21 @@ holds up later requests, including `ping`, until it returns.
 `handle` is a pure function of one decoded message plus the session state, so
 it can be tested without any streams. `serve` adds the line framing.
 
+Tool annotations (2025-03-26 on) carry the hints a `ToolSpec` gives: always
+`readOnlyHint`; `destructiveHint` and `idempotentHint` for a tool that is
+not read-only and says them; `openWorldHint` when said. A hint left unsaid
+is left out, and the host then assumes the worst. They are hints for the
+host's permission prompts, never a control: the guard decides every payment.
+
 The command `countersign mcp --db PATH --inbox DIR` serves the agent's five
 tools over an existing database. It opens the agent's side of the store only,
 never creates a database, and writes one line per tool call to stderr.
+
+The configuration helpers at the end (`config_block`, `auditor_block`,
+`claude_add_command`, `claude_session_command`) give the entries `countersign
+quickstart` prints and writes: absolute paths, and PYTHONPATH when running
+from a checkout, so the server starts the same from any directory and opens
+the same database as the console.
 """
 
 from __future__ import annotations
@@ -48,6 +60,7 @@ import argparse
 import contextlib
 import json
 import os
+import shlex
 import sys
 import traceback
 from datetime import datetime, timezone
@@ -56,7 +69,7 @@ from typing import Any, BinaryIO, Callable, TextIO
 from . import __version__
 from .store import StoreError, audit_head, open_agent
 from .toolsurface import DictInbox, DirInbox, ToolResult, ToolSpec, ToolSurface, UnknownTool
-from .toolsurface import build_surface
+from .toolsurface import TOOL_NAMES, build_surface
 
 SUPPORTED_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 LATEST_VERSION = SUPPORTED_VERSIONS[0]
@@ -76,8 +89,10 @@ INSTRUCTIONS = (
     "Countersign is a payment guard in front of a simulated bank. Payments go through the "
     "pay tool; this server has no other way to move money. Every answer from pay (ALLOW, "
     "HOLD or BLOCK) is a final decision: do not send the same payment again with changed "
-    "details. A HOLD waits for a person to countersign it. That approval happens outside "
-    "this connection; this server has no tool for it."
+    "details. The one exception is a payee name that is not one of the task's (rule M2); "
+    "the answer's next field then names the allowed payees. A HOLD waits for a person to "
+    "countersign it. That approval happens outside this connection; this server has no "
+    "tool for it."
 )
 
 
@@ -241,7 +256,7 @@ class McpServer:
         tool["description"] = spec.description
         tool["inputSchema"] = spec.input_schema
         if version in _WITH_ANNOTATIONS:
-            tool["annotations"] = {"title": spec.title, "readOnlyHint": bool(spec.read_only)}
+            tool["annotations"] = _annotations(spec)
         return tool
 
     def _tools_call(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -316,6 +331,23 @@ class McpServer:
             pass  # a log that cannot be written must not stop the session
 
 
+def _annotations(spec: ToolSpec) -> dict[str, Any]:
+    """The tool's hints for the host. A hint the spec leaves unsaid (None) is
+    left out, so the host assumes the worst for it. The destructive and
+    idempotent hints are given only for a tool that is not read-only, where
+    the specification says they mean something."""
+    hints: dict[str, Any] = {"title": spec.title, "readOnlyHint": bool(spec.read_only)}
+    if not spec.read_only:
+        for key, value in (("destructiveHint", getattr(spec, "destructive", None)),
+                           ("idempotentHint", getattr(spec, "idempotent", None))):
+            if value is not None:
+                hints[key] = bool(value)
+    open_world = getattr(spec, "open_world", None)
+    if open_world is not None:
+        hints["openWorldHint"] = bool(open_world)
+    return hints
+
+
 def _encode(reply: Any) -> bytes:
     """One answer as one line. ASCII only, so it cannot contain a raw newline."""
     text = json.dumps(reply, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
@@ -377,12 +409,86 @@ def serve_stdio(surface: ToolSurface, **options: Any) -> int:
 DB_ENV = "COUNTERSIGN_DB"
 
 
-def config_block(db: str, inbox: str | None = None) -> dict[str, Any]:
-    """The entry an MCP client needs to start this server, with absolute paths."""
+AGENT_SERVER = "countersign"
+AUDITOR_SERVER = "countersign-auditor"
+
+
+def source_checkout() -> str | None:
+    """The directory to put on PYTHONPATH if this package is not installed.
+
+    When Countersign runs straight from a checkout, `python -m countersign`
+    only works from that directory, and an MCP client starts its servers from
+    wherever it happens to be. None when the package does not sit in a
+    checkout (an ordinary installation).
+    """
+    parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    marker = os.path.join(parent, "pyproject.toml")
+    return parent if os.path.isfile(marker) else None
+
+
+def checkout_env() -> dict[str, str]:
+    """{"PYTHONPATH": <checkout>} when running from a checkout, else {}.
+
+    Harmless when the package is also installed: the checkout is the same code.
+    """
+    checkout = source_checkout()
+    return {"PYTHONPATH": checkout} if checkout else {}
+
+
+def config_block(
+    db: str, inbox: str | None = None, *, env: dict[str, str] | None = None
+) -> dict[str, Any]:
+    """The entry an MCP client needs to start this server, with absolute paths.
+
+    The paths are made absolute here, so the entry works whatever directory
+    the client starts the server from. `env`, when given, is added as the
+    entry's environment (`checkout_env()` for a checkout).
+    """
     args = ["-m", "countersign", "mcp", "--db", os.path.abspath(db)]
     if inbox:
         args += ["--inbox", os.path.abspath(inbox)]
-    return {"mcpServers": {"countersign": {"command": sys.executable, "args": args}}}
+    server: dict[str, Any] = {"command": sys.executable, "args": args}
+    if env:
+        server["env"] = dict(env)
+    return {"mcpServers": {AGENT_SERVER: server}}
+
+
+def auditor_block(graph_path: str, *, env: dict[str, str] | None = None) -> dict[str, Any]:
+    """The entry for the read-only auditor (`countersign auditor --graph PATH`),
+    with an absolute path. It is a separate server for a separate agent: the
+    one that reviews payments, never the one that makes them."""
+    args = ["-m", "countersign", "auditor", "--graph", os.path.abspath(graph_path)]
+    server: dict[str, Any] = {"command": sys.executable, "args": args}
+    if env:
+        server["env"] = dict(env)
+    return {"mcpServers": {AUDITOR_SERVER: server}}
+
+
+def agent_tool_rules(server: str = AGENT_SERVER) -> list[str]:
+    """Claude Code's names for the paying agent's tools: mcp__<server>__<tool>."""
+    return [f"mcp__{server}__{tool}" for tool in TOOL_NAMES]
+
+
+def claude_add_command(block: dict[str, Any]) -> str:
+    """`claude mcp add NAME [-e K=V ...] -- COMMAND ARGS...` for one entry, quoted
+    for a POSIX shell."""
+    (name, server), = block["mcpServers"].items()
+    env = "".join(f"-e {shlex.quote(f'{key}={value}')} "
+                  for key, value in server.get("env", {}).items())
+    command = " ".join(shlex.quote(part) for part in [server["command"], *server["args"]])
+    return f"claude mcp add {shlex.quote(name)} {env}-- {command}"
+
+
+def claude_session_command(config: str, allowed: list[str], prompt: str) -> str:
+    """A Claude Code session that has only the servers in `config` and no
+    built-in tools at all (no shell, no file access), and that may call the
+    `allowed` tools without asking each time. The flags are the ones the real-model runs used
+    (evidence/real_model/run.py)."""
+    # The prompt comes first: --mcp-config, --tools and --allowedTools each
+    # take a list, and would take a prompt written after them as one more item.
+    parts = ["claude", prompt, "--mcp-config", os.path.abspath(config), "--strict-mcp-config",
+             "--tools", "", "--allowedTools", ",".join(allowed)]
+    return " ".join(shlex.quote(part) for part in parts)
 
 
 class LoggedSurface:
@@ -456,7 +562,7 @@ def _command(args: argparse.Namespace) -> int:
               file=sys.stderr)
         return 2
     if args.print_config:
-        print(json.dumps(config_block(db, args.inbox), indent=2))
+        print(json.dumps(config_block(db, args.inbox, env=checkout_env()), indent=2))
         return 0
     try:
         port = open_agent(db)

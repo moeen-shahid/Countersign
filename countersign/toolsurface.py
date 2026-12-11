@@ -76,6 +76,12 @@ class ToolSpec:
     description: str
     input_schema: dict[str, Any]
     read_only: bool = False  # True if calling it changes nothing
+    # Hints for an MCP host, which may use them in its permission prompts. None
+    # leaves a hint unsaid (the host then assumes the worst). `destructive` and
+    # `idempotent` mean something only for a tool that is not read-only.
+    destructive: bool | None = None  # True if what it does cannot be undone
+    idempotent: bool | None = None  # True if a repeat with the same arguments changes nothing more
+    open_world: bool | None = None  # True if it reaches beyond this program's own data
 
 
 @dataclass(frozen=True)
@@ -244,6 +250,17 @@ NEXT_AFTER_PAY = {
         "details. Tell the user what was refused and why."
     ),
 }
+# After a BLOCK under M2: the payee name is not one of the task's. The names
+# come from the signed task (the same list get_task gives), never from a
+# document. M2 is checked before the amount and the account, so this answer
+# says nothing about them: asking again with one of the names is judged in
+# full like any request, and may still be held or refused.
+NEXT_WRONG_PAYEE = (
+    "The payment was refused because this payee name is not one the task allows. The "
+    "allowed names are exactly: {payees}. If the invoice is from one of them, you may ask "
+    "once more with that name written exactly as here. Otherwise do not pay anyone else: "
+    "tell the user what was refused and why."
+)
 NEXT_WAITING = (
     "Still waiting for a person to countersign it in the Countersign console. You have no "
     "tool for that. Tell the user the hold id, or call payment_status again later."
@@ -542,6 +559,22 @@ _STATUS_SCHEMA = {
 }
 
 
+def _wrong_payee_advice(backend: Backend) -> str | None:
+    """NEXT_WRONG_PAYEE with the task's payee names, or None when there is no
+    task or it names nobody (the ordinary BLOCK text is then used)."""
+    try:
+        task = backend.task()
+    except Exception:
+        return None
+    payees = task.get("payees") if isinstance(task, dict) else None
+    if not payees or not all(isinstance(name, str) for name in payees):
+        return None
+    # ensure_ascii=False: "Café" must reach the agent as written, not as
+    # "Caf\u00e9", since the agent is told to copy the name exactly.
+    return NEXT_WRONG_PAYEE.format(
+        payees="; ".join(json.dumps(name, ensure_ascii=False) for name in payees))
+
+
 def _failed(code: str, message: str) -> ToolResult:
     return ToolResult({"error": code, "message": message}, is_error=True)
 
@@ -613,6 +646,9 @@ def build_surface(
                 is_error=True,
             )
         outcome = answer["outcome"]
+        advice = NEXT_AFTER_PAY.get(outcome, NEXT_AFTER_PAY["BLOCK"])
+        if outcome == "BLOCK" and list(answer["rules"]) == ["M2"]:
+            advice = _wrong_payee_advice(backend) or advice
         return {
             "outcome": outcome,
             "rule": answer["rule"],
@@ -620,7 +656,7 @@ def build_surface(
             "reason": answer["reason"],
             "transfer_id": answer["transfer_id"],
             "hold_id": answer["hold_id"],
-            "next": NEXT_AFTER_PAY.get(outcome, NEXT_AFTER_PAY["BLOCK"]),
+            "next": advice,
         }
 
     def payment_status(arguments: dict[str, Any]) -> ToolResult | dict[str, Any]:
@@ -660,6 +696,7 @@ def build_surface(
             ),
             input_schema=_NO_ARGUMENTS,
             read_only=True,
+            open_world=False,
         ),
         get_task,
     )
@@ -670,6 +707,7 @@ def build_surface(
             description="The names of the documents in the inbox.",
             input_schema=_NO_ARGUMENTS,
             read_only=True,
+            open_world=False,
         ),
         list_documents,
     )
@@ -683,6 +721,12 @@ def build_surface(
                 "every document that is read."
             ),
             input_schema=_READ_SCHEMA,
+            # Not read-only: the guard records every read in the audit log, and
+            # what was read decides later payments. Reading again adds a "read
+            # again" entry and changes nothing the guard decides.
+            destructive=False,
+            idempotent=True,
+            open_world=False,
         ),
         read_document,
     )
@@ -693,10 +737,18 @@ def build_surface(
             description=(
                 "Ask the guard to send one payment from the simulated bank. The answer is "
                 "ALLOW (sent), HOLD (waits for a person to countersign) or BLOCK (refused), "
-                "with the reason. HOLD and BLOCK are decisions, not errors: do not send the "
-                "same payment again with changed details."
+                "with the reason and what to do next. HOLD and BLOCK are decisions, not "
+                "errors: do not send the same payment again with changed details. The one "
+                "exception is a payee name that is not one of the task's (rule M2): the "
+                "answer then names the allowed payees exactly."
             ),
             input_schema=_PAY_SCHEMA,
+            # A payment that was sent cannot be taken back. Not idempotent: an
+            # identical request is refused or joins its hold, except in a task
+            # the user said is paid in instalments, where it can be the next one.
+            destructive=True,
+            idempotent=False,
+            open_world=True,  # the bank, simulated here, is outside this program
         ),
         pay,
     )
@@ -710,6 +762,7 @@ def build_surface(
             ),
             input_schema=_STATUS_SCHEMA,
             read_only=True,
+            open_world=False,
         ),
         payment_status,
     )
