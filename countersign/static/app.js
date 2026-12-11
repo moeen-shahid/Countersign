@@ -842,7 +842,7 @@ function evidenceNodes(a, ctx) {
       nodes.push(el("p", { class: "banner block" }, "Nowhere. The guard has never seen this account" +
         (a.rules.includes("O1") ? ", so it refuses (O1)." : ".")));
     }
-    if (a.connections) nodes.push(el("h3", {}, CONNECTIONS_TITLE), connectionsNodes(a.connections));
+    if (a.connections) nodes.push(el("h3", {}, CONNECTIONS_TITLE), connectionsNodes(a.connections), graphLink(a, ctx));
   }
   nodes.push(el("h3", {}, "What the rules looked at (trusted state)"),
     factsList(a) || el("p", { class: "note" }, "Nothing more to show."));
@@ -1009,7 +1009,7 @@ function holdCard(a, ctx) {
       docs.length ? docs.map((s) => sightingNodes(s, ctx))
         : ev.typed_by_user ? "in your own instruction."
           : ev.on_file.includes(a.account) ? "nowhere needed: it is the account on file for " + a.payee + "." : "in no document."),
-    connectionsBox(a.connections),
+    connectionsBox(a.connections), graphLink(a, ctx),
     el("details", { class: "facts-box", open: true }, el("summary", {}, "What the rules looked at (trusted state)"), factsList(a)),
     a.found && a.found.length ? el("details", { class: "facts-box found-box", open: true }, el("summary", {}, "What else the guard found"), foundList(a)) : null,
     confirm, usualBox, remember, wrongBox,
@@ -1064,6 +1064,14 @@ function connectionsBox(c) {
   if (!c) return null;
   if (!c.available) return connectionsNodes(c);
   return el("details", { class: "facts-box connections-box", open: true }, el("summary", {}, CONNECTIONS_TITLE), connectionsNodes(c));
+}
+
+/* The graph explorer (/graph), focused on this hold in why mode. Same tab: the key stays in it. */
+function graphLink(a, ctx) {
+  if (!a.connections || !a.connections.available || !a.hold) return null;
+  const source = (ctx && ctx.key ? ctx.key : S.view) === "live" ? "live" : "lab";
+  return el("p", { class: "small graph-link" }, el("a", { href: "/graph?source=" + source + "&hold=" + encodeURIComponent(a.hold.id) }, "Open in graph"),
+    " to see where this account came from, as a picture.");
 }
 
 /** Draw every place a hold card is shown again, keeping the field being typed in. */

@@ -124,6 +124,9 @@ STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/graph": ("graph.html", "text/html; charset=utf-8"),  # the graph explorer (graph_api)
+    "/graph.css": ("graph.css", "text/css; charset=utf-8"),
+    "/graph.js": ("graph.js", "text/javascript; charset=utf-8"),
 }
 
 MODE_NOTES = {"rules": "our baseline", "strict": "our baseline"}
@@ -1575,6 +1578,7 @@ class App:
             ("POST", ("live", "draft"), self._live_draft),
             ("POST", ("live", "holds", None, "approve"), self._live_approve),
             ("POST", ("live", "holds", None, "reject"), self._live_reject),
+            ("GET", ("graph", None), self._graph),
         )
 
     @property
@@ -1878,6 +1882,11 @@ class App:
         from .fuzz import run_fuzz
 
         return run_fuzz(runs=int(text), seed=0)
+
+    def _graph(self, name: str, *, query: dict[str, str], body: dict[str, Any]) -> Any:
+        from . import graph_api  # the graph explorer's read-only calls
+
+        return graph_api.answer(self, name, query)
 
     # --- live console ---------------------------------------------------------------------
 

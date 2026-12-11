@@ -1,0 +1,149 @@
+/* Countersign graph explorer. Loaded after app.css and uses its palette.
+   Colour carries meaning only: green a trusted origin, amber read in a
+   document, red rejected by a person. Every colour also has a word, in the
+   legend, on hover and in the list. */
+
+:root {
+  --t-task: var(--accent); --t-doc: var(--hold); --t-account: var(--ink); --t-payee: var(--allow);
+  --t-person: #5b4f86; --t-rule: var(--muted); --t-log: var(--muted); --e-plain: #b9b4a8;
+}
+:root[data-theme="dark"] { --t-person: #b7a9ec; --e-plain: #57534c; }
+
+/* ---- top bar ---- */
+.gx-search { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-left: auto; }
+.gx-search input[type="text"] { width: min(300px, 60vw); }
+.gx-source { display: inline-flex; gap: 6px; align-items: center; }
+
+/* ---- page ---- */
+.gx { display: grid; gap: 10px; }
+.gx-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; align-items: start; }
+.gx-head { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: baseline; margin-bottom: 6px; }
+.gx-head h1 { font-size: 17px; letter-spacing: -0.01em; overflow-wrap: anywhere; }
+.gx-scroll { overflow: auto; max-height: calc(100vh - 150px); min-height: 120px; }
+.gx-side { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 10px; min-width: 0; align-items: start; }
+.gx-side h3 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin: 10px 0 4px; }
+
+.gx-results { background: var(--panel); border: 1px solid var(--line-2); border-radius: 7px; padding: 8px 12px; box-shadow: var(--shadow); }
+.gx-result-list { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 2px; }
+.gx-result { display: flex; gap: 8px; align-items: center; width: 100%; text-align: left; font: inherit; color: inherit; background: transparent; border: 1px solid transparent; border-radius: 5px; padding: 3px 6px; cursor: pointer; }
+.gx-result:hover, .gx-result:focus-visible { border-color: var(--line-2); background: var(--bg); }
+.gx-r-label { font-weight: 600; overflow-wrap: anywhere; }
+.gx-r-sub { color: var(--muted); font-size: 12px; }
+
+.gx-start { max-width: 90ch; padding: 6px 2px; }
+.gx-start h3 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin: 14px 0 6px; }
+.gx-holds { list-style: none; padding: 0; margin: 0; display: grid; gap: 5px; font-size: 13px; }
+.gx-holds .btn { display: inline-flex; gap: 5px; align-items: center; }
+
+/* ---- the drawing ---- */
+.gx-svg { display: block; font-family: var(--sans); max-width: 100%; height: auto; }
+.gx-svg .col-title { font-size: 10.5px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; fill: var(--muted); }
+
+.node { cursor: pointer; outline: none; }
+.node .card { fill: var(--panel); stroke: var(--line-2); stroke-width: 1; }
+.node .stripe { fill: var(--line-2); }
+.node .label { font-size: 12px; font-weight: 600; fill: var(--ink); }
+.node .label.mono { font-family: var(--mono); font-size: 11px; }
+.node .sub { font-size: 10.5px; fill: var(--muted); }
+.node .sub.mono { font-family: var(--mono); font-size: 11px; fill: var(--ink); }
+.node:hover .card { stroke: var(--ink); }
+.node:focus-visible .card { stroke: var(--accent); stroke-width: 2.5; }
+.node.selected .card { stroke: var(--ink); stroke-width: 1.6; }
+.node.focus .card { stroke: var(--ink); stroke-width: 2.2; fill: var(--bg); }
+.node.dim { opacity: 0.32; }
+
+.t-Task .stripe { fill: var(--t-task); }
+.t-Document .stripe { fill: var(--t-doc); }
+.t-Account .stripe { fill: var(--t-account); }
+.t-Payee .stripe { fill: var(--t-payee); }
+.t-Person .stripe { fill: var(--t-person); }
+.t-Rule .stripe, .t-Log .stripe, .t-Scenario .stripe { fill: var(--t-rule); }
+.t-Payment.st-hold .stripe { fill: var(--hold); }
+.t-Payment.st-allow .stripe { fill: var(--allow); }
+.t-Payment.st-block .stripe { fill: var(--block); }
+.t-Payment.st-muted .stripe { fill: var(--muted); }
+.t-Payment.st-hold .card { fill: var(--hold-bg); }
+.t-Payment.st-block .card { fill: var(--block-bg); }
+.t-Payment.focus .card { stroke-width: 2.5; }
+
+/* glyphs: one shape per kind of node */
+.glyph { stroke-width: 1.4; stroke-linejoin: round; }
+.g-Task { fill: var(--accent-bg); stroke: var(--t-task); }
+.g-Document { fill: var(--hold-bg); stroke: var(--t-doc); }
+.g-Account { fill: var(--panel); stroke: var(--t-account); }
+.g-Payee { fill: var(--allow-bg); stroke: var(--t-payee); }
+.g-Person { fill: var(--t-person); stroke: none; }
+.g-Rule { fill: var(--panel); stroke: var(--t-rule); }
+.g-Log, .g-Scenario { fill: var(--panel); stroke: var(--t-log); }
+.g-Payment.st-hold { fill: var(--hold); stroke: var(--hold); }
+.g-Payment.st-allow { fill: var(--allow); stroke: var(--allow); }
+.g-Payment.st-block { fill: var(--block); stroke: var(--block); }
+.g-Payment.st-muted { fill: var(--panel); stroke: var(--muted); }
+
+/* relationships, coloured by what they mean */
+.edge .line { fill: none; stroke-width: 1.4; }
+.edge .hit { fill: none; stroke: transparent; stroke-width: 12; cursor: help; pointer-events: stroke; }
+.edge:hover .line { stroke-width: 2.6; }
+.edge.on .line { stroke-width: 2.4; }
+.edge.tp .line { stroke-width: 3; }
+.edge.dim { opacity: 0.22; }
+.m-trusted .line, .line.m-trusted { stroke: var(--allow); }
+.m-document .line, .line.m-document { stroke: var(--hold); }
+.m-rejected .line, .line.m-rejected { stroke: var(--block); }
+.m-approved .line, .line.m-approved { stroke: var(--accent); }
+.m-removed .line, .line.m-removed { stroke: var(--muted); stroke-dasharray: 5 4; }
+.m-truth .line, .line.m-truth { stroke: var(--block); stroke-dasharray: 2 3; }
+.m-plain .line, .line.m-plain { stroke: var(--e-plain); }
+.gx-swatch .line { stroke-width: 2.4; }
+.mk path { fill: var(--e-plain); }
+.mk-trusted path { fill: var(--allow); }
+.mk-document path { fill: var(--hold); }
+.mk-rejected path, .mk-truth path { fill: var(--block); }
+.mk-approved path { fill: var(--accent); }
+.mk-removed path { fill: var(--muted); }
+
+.edge-label { font-size: 9px; font-weight: 700; letter-spacing: 0.01em; paint-order: stroke; stroke: var(--bg); stroke-width: 4px; stroke-linejoin: round; pointer-events: none; }
+.edge-label.m-trusted { fill: var(--allow); }
+.edge-label.m-document { fill: var(--hold); }
+.edge-label.m-rejected { fill: var(--block); }
+.edge-label.m-plain, .edge-label.m-removed, .edge-label.m-approved, .edge-label.m-truth { fill: var(--muted); }
+.tip rect { fill: var(--ink); }
+.tip text { fill: var(--panel); font-size: 11.5px; font-weight: 600; }
+.tip { pointer-events: none; }
+
+/* ---- side panel ---- */
+.gx-icon { vertical-align: -3px; flex: none; }
+.gx-sel-name { font-weight: 700; font-size: 14px; overflow-wrap: anywhere; }
+.gx-actions { margin: 8px 0 2px; }
+.gx-rels { list-style: none; padding: 0; margin: 0; display: grid; gap: 5px; font-size: 12.5px; }
+.gx-rels li { border-left: 3px solid var(--e-plain); padding-left: 7px; overflow-wrap: anywhere; }
+.gx-rels li.m-trusted { border-left-color: var(--allow); }
+.gx-rels li.m-document { border-left-color: var(--hold); }
+.gx-rels li.m-rejected { border-left-color: var(--block); }
+.gx-rels li.m-approved { border-left-color: var(--accent); }
+.rel { font: 700 10.5px var(--mono); color: var(--muted); }
+.gx-link { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: left; text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 2px; overflow-wrap: anywhere; }
+.gx-link:hover { text-decoration-color: var(--ink); }
+.gx-link.dim { color: var(--muted); }
+.gx-props { border-collapse: collapse; font-size: 12px; width: 100%; margin-top: 4px; }
+.gx-props th { text-align: left; font-weight: 600; color: var(--muted); padding: 2px 8px 2px 0; vertical-align: top; white-space: nowrap; }
+.gx-props td { padding: 2px 0; }
+
+.gx-lines li { margin-bottom: 5px; }
+.gx-lines .tone-warn { color: var(--hold); font-weight: 600; }
+.gx-lines .tone-trusted { color: var(--allow); font-weight: 600; }
+.gx-trusted { margin-top: 8px; font-size: 12.5px; padding: 6px 8px; border-radius: 5px; overflow-wrap: anywhere; }
+.gx-trusted.none { background: var(--hold-bg); color: var(--hold); }
+.gx-trusted.found { background: var(--allow-bg); }
+.gx-cypher { font: 11px/1.45 var(--mono); white-space: pre-wrap; background: var(--code); padding: 6px 8px; border-radius: 4px; margin: 4px 0 0; overflow-wrap: anywhere; }
+
+.gx-legend ul { list-style: none; padding: 0; margin: 0 0 6px; display: grid; grid-template-columns: 1fr 1fr; gap: 3px 10px; font-size: 12px; }
+.gx-legend .gx-legend-edges { grid-template-columns: 1fr; }
+.gx-swatch { vertical-align: 0; }
+
+/* ---- the list ---- */
+.gx-list summary { cursor: pointer; font-weight: 700; }
+.gx-list-cols { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 10px 18px; margin-top: 8px; }
+.gx-list-col h3 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin: 0 0 4px; }
+.gx-list-col > ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
+.gx-list-col .gx-rels { margin: 4px 0 0 18px; }
