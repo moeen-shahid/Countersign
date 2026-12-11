@@ -2675,3 +2675,7 @@ def add_cli(subparsers: Any) -> None:
     counts.add_argument("--graph", metavar="PATH", help=graph_help)
     counts.add_argument("--json", action="store_true", help="print the counts as JSON")
     counts.set_defaults(func=_run(_cmd_summary))
+
+    from .graph_browse import add_cli as add_browse  # noqa: PLC0415 - it imports this module
+
+    add_browse(actions, graph_help)
