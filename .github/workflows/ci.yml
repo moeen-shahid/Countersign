@@ -1,26 +1,115 @@
-name: tests
+# Countersign CI: the unit tests and the benchmark on Linux, macOS and Windows,
+# with Python 3.10 (the floor in pyproject.toml) and 3.13, once without relate-db
+# (the graph tests skip, and the graph command must answer with exit code 3) and
+# once with the graph extra. Twelve jobs. See docs/ci-portability.md.
+#
+# Every run step uses bash (Git Bash on Windows), so one script serves all three
+# systems. PYTHONIOENCODING and PYTHONUTF8 are deliberately not set: on Windows,
+# output redirected to a file is encoded as cp1252, which is the case
+# countersign/__main__.py has to survive.
+
+name: CI
 
 on:
   push:
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
+    name: ${{ matrix.os }}, Python ${{ matrix.python-version }}, ${{ matrix.relate }} Relate
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    # Windows runs, but does not fail the workflow yet: no Windows machine was
+    # available to run the suite before this was written, and a few tests are
+    # known to assume POSIX (owner-only file modes, os.mkfifo, a control
+    # character in a file name). docs/ci-portability.md has the patch; once
+    # Windows is green, delete this line.
+    continue-on-error: ${{ matrix.os == 'windows-latest' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
-        python: ["3.10", "3.11", "3.12", "3.13"]
-        include:
-          - os: macos-latest
-            python: "3.13"
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Quoted: unquoted, YAML reads 3.10 as the number 3.1.
+        python-version: ["3.10", "3.13"]
+        relate: [without, with]
+    defaults:
+      run:
+        shell: bash
     steps:
+      # Windows runners check text files out with CRLF line endings by default.
+      # Keep the bytes the same as on Linux and macOS, so a failure on Windows
+      # is about Windows and not about line endings. (graph/countersign.rl is
+      # binary to git either way.)
+      - name: Check out with LF line endings
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python }}
-      - name: Unit tests (standard library only, no network)
-        run: python -m unittest -v
-      - name: Benchmark runs
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      # A regular install, so the console script and the packaged static files
+      # are checked as a user gets them. The core has no dependencies.
+      - name: Install Countersign (core only)
+        if: matrix.relate == 'without'
+        run: python -m pip install .
+
+      # The graph extra, editable as for development. Double quotes work in
+      # bash, PowerShell and cmd alike. relate-db is pinned to >=1.6,<1.7.
+      - name: Install Countersign with the graph extra
+        if: matrix.relate == 'with'
+        run: python -m pip install -e ".[graph]"
+
+      - name: Check that relate-db is present only where intended
+        run: |
+          python -m pip list
+          python -c "import sys; from countersign import graph; want = '${{ matrix.relate }}' == 'with'; print('relate-db available:', graph.available()); sys.exit(graph.available() != want)"
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests -q
+
+      # Exit code 1 if any scenario no longer gets the decision it expects.
+      - name: Benchmark
         run: python -m countersign benchmark
+
+      - name: Console script and packaged files, outside the checkout
+        working-directory: ${{ runner.temp }}
+        run: |
+          countersign --version
+          countersign demo --fast > demo.txt
+          tail -n 5 demo.txt
+          python -c "import os, countersign; p = os.path.join(os.path.dirname(countersign.__file__), 'static', 'index.html'); print(p); assert os.path.isfile(p)"
+
+      - name: Without Relate, the graph command exits 3 with the install hint
+        if: matrix.relate == 'without'
+        run: |
+          set +e
+          python -m countersign graph summary 2> err.txt
+          code=$?
+          set -e
+          cat err.txt
+          test "$code" = 3
+          grep -F "pip install relate-db" err.txt
+
+      # attack-18's payee hides a zero-width space, which cp1252 cannot encode;
+      # it must come out as the six characters \u200b, not as a crash.
+      - name: With Relate, graph commands on a cp1252 stdout
+        if: matrix.relate == 'with'
+        env:
+          PYTHONIOENCODING: cp1252
+        run: |
+          python -m countersign graph summary
+          python -m countersign graph trace 8 --scenario attack-18 > trace.txt
+          cat trace.txt
+          grep -F 'Hosting\u200b Ltd' trace.txt
