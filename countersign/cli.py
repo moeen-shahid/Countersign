@@ -33,6 +33,7 @@ COMMAND_MODULES = (
     "anchor",
     "fuzz",
     "graph",
+    "auditor",
 )
 
 
